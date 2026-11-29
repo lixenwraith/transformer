@@ -109,10 +109,12 @@ that a document now states, and link the document instead.
   the checkout: `Load` the file, `Forward` the frames, and take the largest
   difference from PyTorch's outputs.
 - Check two shapes: the trainer's default and one with convolutions and towers
-  (`convs=[(4, 3, 3, 1), (6, 1, 5, 2)], towers=[(2, 2), (3, 7)]` at width 32),
-  which together cover every tensor and both namings. Rounding leaves the
-  largest difference near a millionth of the largest output; one orders of
-  magnitude past that is a mismatch.
+  (`convs=[(4, 3, 3, 1), (6, 1, 5, 2)], towers=[(2, 2), (3, 12)]` at width 32),
+  which together cover every tensor and both namings, each plain, with a
+  block's convolution (`kernel=15`), with the gate (`gate="gelu"`, `ffn=682`
+  at the default) and with both. Rounding leaves the largest difference near a
+  millionth of the largest output, the gate's up to twice the plain's; one
+  orders of magnitude past that is a mismatch.
 - A change to the input checks both shapes again at `channels=2` too, on
   `ripmodels.features(frames, 2)`, the band frames' two planes in dB, over
   three seeds.
