@@ -93,8 +93,10 @@ Hz to the rip, 86 a second of audio.
 - `BenchmarkForward`: the frame model, 3,426,199 weights, width 256 in eight
   heads, four layers, a feed-forward of 1024 and a window of 64, over 512
   frames of 316 inputs in two channels into 407 outputs, 9.4 MB a call.
-- `BenchmarkCellNet`: the notes model, 200,055 weights, 32 channels of 271
-  inputs, 88 cells, `Long` 3, 9 and 27, 4,532 outputs, over 2584 frames, 30 s.
+- `BenchmarkCellNet`: the notes models, 32 channels of 271 inputs, 88 cells,
+  `Long` 3, 9 and 27, 4,532 outputs, over 2584 frames, 30 s: `cell32`, the one
+  in use, 200,055 weights, and `cell128`, the size ruled for it, `Reduce` 16,
+  `Wide` 32 and `Cell` 128, 1,145,103.
 - `BenchmarkStream`: their frames through a stream, 43 a write as the rip's
   half second.
 
@@ -125,6 +127,25 @@ runs blocks of the stream's pass, and allocates 6.5 MB a call on one core
 where it took 27.5, 13.4 MB on four where it took 97. On one core it is one
 block, no frame around a block computed again: 3150 frames a second near and
 2310 long, where the blocks gave the table's 2810 and 1910.
+
+The notes models, frames a second on a 4-vCPU Xeon with AVX2 at 2.2 GHz,
+medians of five, one `-cpu` a process: `dot` an output against a cell's patch,
+then `dots`, a weight row against three, then a stream's layers across the
+cores. A call allocates the same in all three but a stream's on four cores,
+0.8 MB more with the split.
+
+```
+                      dot an output     dots              the split
+                      1 core  4 cores   1 core  4 cores   1 core  4 cores
+Forward, cell32         1208     4016     2058     6580     2050     6505
+Forward, cell128         158      517      276      871      271      902
+stream, cell32          1197     1194     2161     2009     2018     4740
+stream, cell128          157      150      274      265      277      966
+```
+
+The split costs one core nothing: its stream at cell32 read 1993 and 2043, the
+builds before and after it alternated six times, where runs of one build spread
+up to 10%.
 
 The plain loops ran `BenchmarkForward` a fifth as fast as the kernels, both
 with `math.Erf`: 390 frames a second against 1977 on an earlier Xeon, 421
@@ -163,24 +184,34 @@ stream does, so the weights expect it.
 ### Spread a stream's write over the cores
 
 - Priority: P3
-- Affected files: `cells.go` (`cellPass`), `stream.go`, `transformer.go`
-  (`across`)
+- Affected files: `cells.go` (`cellPass`), `stream.go`
 
-A cell net's stream runs on its caller's goroutine, 2300 frames a second on
-any number of cores, and a transformer's hands each of four cores eleven
-frames of a 43-frame write, 7760 frames a second against `Forward`'s 12490
-over 512 (above). A cell net's convolution could run its cells across the
-cores; where the transformer's write loses its third is unmeasured.
+A cell net's stream splits each layer over the cores, a frame's three cells a
+unit and a goroutine at least `splitWork`: four cores run cell128 at 966 frames
+a second (above). What is left: at cell32 the inputs' and the heads' copies and
+the regions' averages stay on one goroutine, 55 µs a frame, a third of four
+cores' time; chunks of 64 frames, a write a step, ran four cores 11% faster at
+cell32 and 6% at cell128 for 6 and 16 MB more a stream, a step of near at
+cell128 touching 5.6 MB where 16 frames touch 3.1, against the laptop's 6 MB
+L3; and a transformer's write, which hands four cores eleven frames of 43 each,
+7760 frames a second against `Forward`'s 12490 over 512, loses its third
+unmeasured.
 
 ### Make the cell net's pass cheaper
 
 - Priority: P2
 - Affected files: `cells.go` (`conv.run`), `kernel_*`
 
-On one core the profile gives `dot` 79%, a row's GELU 4% and the loops and
-copies the rest. `dot` reads two floats a multiply, so a kernel of four weight
-rows against one or two patches, which shares its loads, would near double it:
-`conv.run` dots every output channel against one patch.
+`dots` loads a weight row once for three cells' patches, each sum `dot`'s to
+the bit. At cell128 on one Xeon core the profile gave `dot` 90%, near 32%, the
+long three 42%, wide 15% and the cells 8%, and gives the kernel 88%, the
+patches' copies 4% and a row's GELU 2%; three weight rows against one patch
+ran 196 frames a second. What is left: the laptop's reading. Its L1 of 32 KB
+does not hold near's three patches, 32 KB: reading a frame's rows in place
+would hold them in 18 KB where a span is a multiple of 32 floats (near and
+long). Its two load ports run the kernel's 16 loads a 12 multiply-adds of
+eight at 1.5 a cycle: two weight rows against three patches in two passes over
+the row, each half of `dot`'s accumulators, load 10.
 
 ### Make a phone's cores beat one at 512 frames
 
