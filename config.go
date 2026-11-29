@@ -32,12 +32,11 @@ type Tower struct {
 	Layers, Outputs int
 }
 
-// Config is a model's shape: features in, the channels of them a frame lays end
-// to end (none: one), the convolutions before the input layer, the width, the
-// attention heads and layers, the feed-forward width, the frames attended to
-// either side, the towers (none: one of Layers computing every head), and the
-// output heads. Cells, when given, is the model in place of all between, and
-// Constants what its trainer states beside it.
+// Config is a model's shape: features in and the channels a frame lays end to
+// end (none: one), the convolutions before the input layer, the width, the
+// attention heads, layers and feed-forward width, the frames attended either
+// side, a block's convolution's odd frames (none: none), the towers (none: one
+// stack of Layers) and the output heads; or Cells in place of all between.
 type Config struct {
 	Inputs    int
 	Channels  int
@@ -47,6 +46,7 @@ type Config struct {
 	Layers    int
 	FFN       int
 	Window    int
+	Kernel    int
 	Towers    []Tower
 	Outputs   []Head
 	Cells     *Cells
@@ -120,7 +120,7 @@ func (c Config) validateCells() error {
 		return true
 	}
 	switch {
-	case len(c.Convs) > 0 || c.Dim != 0 || c.Heads != 0 || c.Layers != 0 || c.FFN != 0 || c.Window != 0 || len(c.Towers) > 0:
+	case len(c.Convs) > 0 || c.Dim != 0 || c.Heads != 0 || c.Layers != 0 || c.FFN != 0 || c.Window != 0 || c.Kernel != 0 || len(c.Towers) > 0:
 		return errors.New("transformer: a cell net takes no transformer sizes")
 	case n.Bins < 1 || n.Bins > c.Inputs || n.Reduce < 1 || n.Wide < 1 || n.Cell < 1 || n.Stride < 1 || n.Depth < 0 || n.Read < 1 || n.Regions < 1 || n.Frame < 1 || n.Dilation < 1:
 		return fmt.Errorf("transformer: cell net %+v: a count under one, or more bins than inputs", *n)
@@ -240,6 +240,8 @@ func (c Config) validateTransformer() error {
 		return errors.New("transformer: a size is not positive")
 	case c.Dim%c.Heads != 0:
 		return fmt.Errorf("transformer: width %d is not a multiple of %d heads", c.Dim, c.Heads)
+	case c.Kernel < 0 || c.Kernel%2 == 0 && c.Kernel != 0:
+		return fmt.Errorf("transformer: a block's convolution of %d frames, want an odd count or none", c.Kernel)
 	}
 	return nil
 }

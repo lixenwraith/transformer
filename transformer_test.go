@@ -39,6 +39,19 @@ func frames(T, n int, seed uint64) [][]float32 {
 	return out
 }
 
+// unlike is T frames of n features unlike each other, which attention and a
+// block's convolution tell apart where frames alike would weigh alike
+func unlike(T, n int) [][]float32 {
+	in := make([][]float32, T)
+	for f := range in {
+		in[f] = make([]float32, n)
+		for i := range in[f] {
+			in[f][i] = float32(math.Sin(1.3*float64(f) + 0.7*float64(i) + 0.1*float64(f*i)))
+		}
+	}
+	return in
+}
+
 // TestAttentionMatchesTheDenseReference checks the windowed heads against a
 // plain float64 attention over the same window, slopes included.
 func TestAttentionMatchesTheDenseReference(t *testing.T) {
@@ -130,8 +143,9 @@ func TestLayerNormAndGELU(t *testing.T) {
 
 // TestWeightFileRoundTrips is the file's contract: what Save wrote, Load reads
 // into the same shape with the same outputs, two channels, convolutions,
-// towers, constants and a cell net too, as it reads versions 2, 3 and 5, and
-// a damaged file is refused.
+// towers, a block's convolution, constants and a cell net too, each in version
+// 6 but a model with what 7 added, as it reads versions 2, 3 and 5, and a
+// damaged file is refused.
 func TestWeightFileRoundTrips(t *testing.T) {
 	cfg := tiny()
 	staged := tiny()
@@ -139,13 +153,22 @@ func TestWeightFileRoundTrips(t *testing.T) {
 	staged.Convs = []Conv{{Out: 2, Time: 3, Freq: 3, Pool: 1}, {Out: 3, Time: 1, Freq: 3, Pool: 2}}
 	staged.Towers = []Tower{{Layers: 1, Outputs: 1}, {Layers: 2, Outputs: 1}}
 	staged.Constants = []Constant{{"low", 21}, {"share", 0.25}}
+	conformer := staged
+	conformer.Kernel = 3
 	whole := tinyCells() // its regions over every bin, as a file before version 6 has them
 	whole.Cells.PoolFirst, whole.Cells.PoolBins = 0, 0
-	for _, c := range []Config{staged, tinyCells(), whole, cfg} {
+	for _, c := range []Config{staged, conformer, tinyCells(), whole, cfg} {
 		m, _ := NewRandom(c, 11)
 		var b bytes.Buffer
 		if err := m.Save(&b); err != nil {
 			t.Fatal(err)
+		}
+		want := uint32(6)
+		if c.Kernel > 0 {
+			want = 7
+		}
+		if v := binary.LittleEndian.Uint32(b.Bytes()[4:]); v != want {
+			t.Fatalf("%+v saved as version %d, want %d", c, v, want)
 		}
 		back, err := Load(bytes.NewReader(b.Bytes()))
 		if err != nil {
@@ -154,8 +177,8 @@ func TestWeightFileRoundTrips(t *testing.T) {
 		if back.Parameters() != m.Parameters() || back.Config().outputSize() != c.outputSize() {
 			t.Fatalf("loaded %d parameters of %d", back.Parameters(), m.Parameters())
 		}
-		if got := back.Config(); !slices.Equal(got.Constants, c.Constants) || !reflect.DeepEqual(got.Cells, c.Cells) {
-			t.Fatalf("loaded constants %v and cells %+v, saved %v and %+v", got.Constants, got.Cells, c.Constants, c.Cells)
+		if got := back.Config(); !slices.Equal(got.Constants, c.Constants) || !reflect.DeepEqual(got.Cells, c.Cells) || got.Kernel != c.Kernel {
+			t.Fatalf("loaded constants %v, cells %+v and kernel %d, saved %v, %+v and %d", got.Constants, got.Cells, got.Kernel, c.Constants, c.Cells, c.Kernel)
 		}
 		in := frames(7, c.Inputs*c.channels(), 5)
 		a, got := m.Forward(in), back.Forward(in)
@@ -226,10 +249,10 @@ func TestWeightFileRoundTrips(t *testing.T) {
 }
 
 // TestADigestIsWhatItsHeadsRead: a weight moves a digest of heads where it moves
-// their outputs and nowhere else, in either kind and in towers, a key's bias
-// (alike at every frame a query weighs) staying in its tower's; a head grown
-// after them leaves it, a window or a long convolution's spacing moves it on the
-// heads that read it, and a head the model lacks is named.
+// their outputs and nowhere else, in either kind, in towers and in a block's
+// convolution, a key's bias (alike at every frame a query weighs) in its tower's;
+// a head grown after them leaves it, a window or a long convolution's spacing
+// moves it on the heads that read it, and a head the model lacks is named.
 func TestADigestIsWhatItsHeadsRead(t *testing.T) {
 	staged := tiny()
 	staged.Channels = 2
@@ -237,6 +260,8 @@ func TestADigestIsWhatItsHeadsRead(t *testing.T) {
 	staged.Towers = []Tower{{Layers: 1, Outputs: 1}, {Layers: 2, Outputs: 1}}
 	cells := tinyCells()
 	cells.Outputs = append(cells.Outputs, Head{"g", 2})
+	conformer := tiny()
+	conformer.Kernel = 3
 	digest := func(m *Model, heads []string) uint64 {
 		d, err := m.Digest(heads...)
 		if err != nil {
@@ -251,6 +276,7 @@ func TestADigestIsWhatItsHeadsRead(t *testing.T) {
 		apart func(*Config)
 	}{
 		{tiny(), [][]string{{"a"}, {"b"}, {"a", "b"}}, Head{"c", 2}, func(c *Config) { c.Window++ }},
+		{conformer, [][]string{{"a"}, {"b"}, {"a", "b"}}, Head{"c", 2}, func(c *Config) { c.Window++ }},
 		{staged, [][]string{{"a"}, {"b"}}, Head{}, func(c *Config) { c.Window++ }},
 		{cells, [][]string{{"c1"}, {"c2"}, {"f"}, {"g"}, {"c1", "f"}}, Head{"h", 1}, func(c *Config) {
 			k := *c.Cells
@@ -259,13 +285,7 @@ func TestADigestIsWhatItsHeadsRead(t *testing.T) {
 		}},
 	} {
 		m, _ := NewRandom(c.cfg, 3)
-		in := make([][]float32, 9) // frames unlike each other, or attention weighs alike
-		for f := range in {
-			in[f] = make([]float32, c.cfg.Inputs*c.cfg.channels())
-			for i := range in[f] {
-				in[f][i] = float32(math.Sin(1.3*float64(f) + 0.7*float64(i) + 0.1*float64(f*i)))
-			}
-		}
+		in := unlike(9, c.cfg.Inputs*c.cfg.channels())
 		for _, heads := range c.heads {
 			was, out := digest(m, heads), m.Forward(in)
 			for _, w := range m.net.tensors() {
@@ -546,6 +566,108 @@ func TestForwardShapesAndDeterminism(t *testing.T) {
 	}
 }
 
+// TestABlockMatchesItsDefinition: a block with a convolution, run in float64
+// over a sequence as format.md states it, its attention a frame's own (a window
+// of none) and its biases set, gives Forward's outputs; the sigmoid it gates
+// and swishes by is within 1.9e-7 of 1/(1 + e^−x) as each float32 is, below 87
+// in size, 0 or 1 past it, and a NaN a NaN.
+func TestABlockMatchesItsDefinition(t *testing.T) {
+	cfg := Config{Inputs: 6, Dim: 8, Heads: 2, Layers: 1, FFN: 12, Kernel: 5, Outputs: []Head{{"y", 3}}}
+	m, _ := NewRandom(cfg, 9)
+	n := m.net.(*transformerNet)
+	for i, tn := range n.tensors() {
+		if len(tn.dims) == 1 {
+			copy(tn.data, frames(1, len(tn.data), uint64(i))[0])
+		}
+	}
+	const T = 9
+	in := unlike(T, cfg.Inputs)
+	got := m.Forward(in)
+	lin := func(l *linear, x []float64) []float64 {
+		y := make([]float64, l.Out)
+		for o := range y {
+			y[o] = float64(l.B[o])
+			for i, v := range x {
+				y[o] += float64(l.W[o*l.In+i]) * v
+			}
+		}
+		return y
+	}
+	norm := func(ln *layerNorm, x []float64) []float64 {
+		var mean, sq float64
+		for _, v := range x {
+			mean += v / float64(len(x))
+		}
+		for _, v := range x {
+			sq += (v - mean) * (v - mean) / float64(len(x))
+		}
+		y := make([]float64, len(x))
+		for i, v := range x {
+			y[i] = (v-mean)/math.Sqrt(sq+layerNormEps)*float64(ln.G[i]) + float64(ln.B[i])
+		}
+		return y
+	}
+	sig := func(x float64) float64 { return 1 / (1 + math.Exp(-x)) }
+	tw := &n.towers[0]
+	l, c := &tw.layers[0], tw.layers[0].conv
+	h, g := make([][]float64, T), make([][]float64, T)
+	for f := range T {
+		x := make([]float64, cfg.Inputs)
+		for i, v := range in[f] {
+			x[i] = float64(v)
+		}
+		h[f] = lin(&n.in, x)
+		a := lin(&l.o, lin(&l.v, norm(&l.ln1, h[f])))
+		for i := range h[f] {
+			h[f][i] += a[i]
+		}
+		u := lin(&c.up, norm(&c.ln1, h[f]))
+		for i := range cfg.Dim {
+			g[f] = append(g[f], u[i]*sig(u[cfg.Dim+i]))
+		}
+	}
+	for f := range T {
+		d := make([]float64, cfg.Dim)
+		for ch := range d {
+			d[ch] = float64(c.depth.B[ch])
+			for j := range cfg.Kernel {
+				if s := f + j - cfg.Kernel/2; s >= 0 && s < T {
+					d[ch] += float64(c.depth.W[ch*cfg.Kernel+j]) * g[s][ch]
+				}
+			}
+		}
+		d = norm(&c.ln2, d)
+		for i, v := range d {
+			d[i] = v * sig(v)
+		}
+		for i, v := range lin(&c.down, d) {
+			h[f][i] += v
+		}
+		ff := lin(&l.ff1, norm(&l.ln2, h[f]))
+		for i, v := range ff {
+			ff[i] = 0.5 * v * (1 + math.Erf(v/math.Sqrt2))
+		}
+		for i, v := range lin(&l.ff2, ff) {
+			h[f][i] += v
+		}
+		for i, w := range lin(&tw.out, norm(&tw.ln, h[f])) {
+			if d := math.Abs(float64(got[f][i]) - w); d > 1e-5*(1+math.Abs(w)) {
+				t.Fatalf("frame %d output %d: %g, want %g", f, i, got[f][i], w)
+			}
+		}
+	}
+	for i := -87<<6 + 1; i < 87<<6; i++ {
+		x := float32(i) / 64
+		if s, want := sigmoid(x), sig(float64(x)); math.Abs(float64(s)-want) > 1.9e-7*want {
+			t.Errorf("sigmoid(%g) = %g, exactly %g", x, s, want)
+		}
+	}
+	inf := float32(math.Inf(1))
+	if a, b, c, d, e := sigmoid(87), sigmoid(-87), sigmoid(inf), sigmoid(-inf), sigmoid(float32(math.NaN())); a != 1 || b != 0 || c != 1 || d != 0 || e == e {
+		t.Errorf("sigmoid of ±87, ±Inf and NaN is %g, %g, %g, %g and %g", a, b, c, d, e)
+	}
+}
+
 // streamed is in through a stream of m waiting ahead frames, cut into blocks of
 // block's sizes; each output must come once wait frames follow its own
 func streamed(t *testing.T, m *Model, in [][]float32, ahead, wait int, block func() int) [][]float32 {
@@ -563,15 +685,18 @@ func streamed(t *testing.T, m *Model, in [][]float32, ahead, wait int, block fun
 
 // TestAStreamGivesForwardsOutputs: a stream that waits a model's reach gives
 // Forward's outputs bit for bit however its frames are cut, each once the frames
-// it reads are in: a transformer's with convolutions and towers, and a cell
-// net's past Forward's own blocks, their biases not zero.
+// it reads are in: a transformer's with convolutions and towers, one with a
+// convolution in each block too, and a cell net's past Forward's own blocks,
+// their biases not zero, over frames unlike each other.
 func TestAStreamGivesForwardsOutputs(t *testing.T) {
 	staged := tiny()
 	staged.Channels = 2
 	staged.Convs = []Conv{{Out: 2, Time: 3, Freq: 3, Pool: 1}, {Out: 3, Time: 1, Freq: 3, Pool: 2}}
 	staged.Towers = []Tower{{Layers: 1, Outputs: 1}, {Layers: 2, Outputs: 1}}
+	conformer := staged
+	conformer.Kernel = 5
 	rng := rand.New(rand.NewPCG(3, 4))
-	for ci, c := range []Config{tiny(), staged, tinyCells()} {
+	for ci, c := range []Config{tiny(), staged, tinyCells(), conformer} {
 		m, _ := NewRandom(c, 11)
 		for i, tn := range m.net.tensors() {
 			if len(tn.dims) == 1 {
@@ -579,11 +704,11 @@ func TestAStreamGivesForwardsOutputs(t *testing.T) {
 			}
 		}
 		r := m.Reach()
-		if want := []int{6, 7, 11}[ci]; r != want {
+		if want := []int{6, 7, 11, 11}[ci]; r != want {
 			t.Fatalf("model %d reaches %d frames, want %d", ci, r, want)
 		}
 		for _, T := range []int{1, r, 3*cellBlock + 5} {
-			in := frames(T, c.Inputs*c.channels(), 5)
+			in := unlike(T, c.Inputs*c.channels())
 			want := m.Forward(in)
 			for cut, block := range []func() int{func() int { return 1 }, func() int { return T }, func() int { return 1 + rng.IntN(3*r) }} {
 				got := streamed(t, m, in, r, r, block)
@@ -601,8 +726,9 @@ func TestAStreamGivesForwardsOutputs(t *testing.T) {
 }
 
 // TestAStreamCutShortAttendsOnlyTheFramesItWaits: under its reach a stream gives
-// each output once ahead frames follow its own, the same however the frames are
-// cut, and a single block's is Forward's over the frames up to the last waited.
+// each output once ahead frames follow its own, or under the half kernels of its
+// convolutions once those do, the same however the frames are cut, and a single
+// block's is Forward's over the frames up to the last waited.
 func TestAStreamCutShortAttendsOnlyTheFramesItWaits(t *testing.T) {
 	one := tiny()
 	one.Layers = 1
@@ -616,12 +742,19 @@ func TestAStreamCutShortAttendsOnlyTheFramesItWaits(t *testing.T) {
 	staged := tiny()
 	staged.Convs = []Conv{{Out: 2, Time: 3, Freq: 3, Pool: 1}}
 	staged.Towers = []Tower{{Layers: 1, Outputs: 1}, {Layers: 2, Outputs: 1}}
-	m, _ = NewRandom(staged, 3)
-	in = frames(40, staged.Inputs, 9)
-	a, b := streamed(t, m, in, 4, 4, func() int { return 1 }), streamed(t, m, in, 4, 4, func() int { return 7 })
-	for i := range a {
-		if !slices.Equal(a[i], b[i]) {
-			t.Fatalf("frame %d differs with the cut: %v and %v", i, a[i], b[i])
+	conformer := staged // its blocks' convolutions wait 2 frames each, the input's 1
+	conformer.Kernel = 5
+	for _, c := range []struct {
+		cfg         Config
+		ahead, wait int
+	}{{staged, 4, 4}, {conformer, 3, 5}, {conformer, 7, 7}} {
+		m, _ = NewRandom(c.cfg, 3)
+		in = unlike(40, c.cfg.Inputs)
+		a, b := streamed(t, m, in, c.ahead, c.wait, func() int { return 1 }), streamed(t, m, in, c.ahead, c.wait, func() int { return 7 })
+		for i := range a {
+			if !slices.Equal(a[i], b[i]) {
+				t.Fatalf("waiting %d, frame %d differs with the cut: %v and %v", c.ahead, i, a[i], b[i])
+			}
 		}
 	}
 }
@@ -630,14 +763,27 @@ func TestAStreamCutShortAttendsOnlyTheFramesItWaits(t *testing.T) {
 // of today: 3.4 million weights, width 256 in eight heads, four layers, a
 // feed-forward of 1024 and a window of 64 frames either side, run over 512
 // frames of 316 inputs in two channels into 407 outputs, on GOMAXPROCS cores
-// (-cpu sets them).
+// (-cpu sets them); and its blocks grown as frameShapes has them.
 func BenchmarkForward(b *testing.B) {
-	m, in := benchTransformer(b)
-	bench(b, len(in), func() { m.Forward(in) })
+	for _, s := range frameShapes {
+		b.Run(s.name, func(b *testing.B) {
+			m, in := benchTransformer(b, s.grow)
+			bench(b, len(in), func() { m.Forward(in) })
+		})
+	}
 }
 
-func benchTransformer(b *testing.B) (*Model, [][]float32) {
-	m, err := NewRandom(Config{Inputs: 316, Channels: 2, Dim: 256, Heads: 8, Layers: 4, FFN: 1024, Window: 64, Outputs: []Head{{"y", 407}}}, 1)
+// frameShapes is the frame model of today and its blocks as they may grow: a
+// convolution of 15 frames after each attention
+var frameShapes = []struct {
+	name string
+	grow func(*Config)
+}{{"plain", func(*Config) {}}, {"conv15", func(c *Config) { c.Kernel = 15 }}}
+
+func benchTransformer(b *testing.B, grow func(*Config)) (*Model, [][]float32) {
+	cfg := Config{Inputs: 316, Channels: 2, Dim: 256, Heads: 8, Layers: 4, FFN: 1024, Window: 64, Outputs: []Head{{"y", 407}}}
+	grow(&cfg)
+	m, err := NewRandom(cfg, 1)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -695,17 +841,22 @@ func benchCellNet(b *testing.B) (*Model, [][]float32) {
 }
 
 // BenchmarkStream is the two benchmarks' frames through a stream, 43 a write
-// as the rip's half second: the transformer waiting its reach and waiting 46
-// frames, and the cell net.
+// as the rip's half second: each of the transformer's shapes waiting its reach
+// and waiting 46 frames, and the cell net.
 func BenchmarkStream(b *testing.B) {
-	t, tin := benchTransformer(b)
-	c, cin := benchCellNet(b)
-	for _, s := range []struct {
+	type run struct {
 		name  string
 		m     *Model
 		in    [][]float32
 		ahead int
-	}{{"transformer", t, tin, t.Reach()}, {"transformer-46", t, tin, 46}, {"cells", c, cin, c.Reach()}} {
+	}
+	var runs []run
+	for _, s := range frameShapes {
+		t, tin := benchTransformer(b, s.grow)
+		runs = append(runs, run{s.name, t, tin, t.Reach()}, run{s.name + "-46", t, tin, 46})
+	}
+	c, cin := benchCellNet(b)
+	for _, s := range append(runs, run{"cells", c, cin, c.Reach()}) {
 		b.Run(s.name, func(b *testing.B) {
 			bench(b, len(s.in), func() {
 				st := s.m.Stream(s.ahead)

@@ -9,7 +9,7 @@ is padded or aligned.
 
 ```
 magic      4 bytes     "VIFT" (56 49 46 54)
-version    u32         6
+version    u32         7, or 6 for a model of nothing 7 added
 kind       u32         0 a transformer, 1 a cell net
 inputs     u32         features in a channel of a frame
 channels   u32         1 or more, the planes of inputs a frame lays end to end
@@ -47,6 +47,8 @@ nconvs     u32         0 to 16, then for each convolution:
 ntowers    u32         0 to 16, then for each tower:
   layers   u32           its blocks
   outputs  u32           how many output heads it computes, the next ones in order
+kernel     u32         frames of each block's convolution, odd, 0 for none
+                       (version 7 on; none before)
 ```
 
 A cell net's, `Config.Cells` in this order:
@@ -101,6 +103,17 @@ of `layers` blocks when ntowers is 0:
   P layers.{j}.v.bias       dim
   P layers.{j}.o.weight     dim × dim
   P layers.{j}.o.bias       dim
+  then with a kernel, C being P "layers.{j}.conv.":
+  C ln1.weight              dim
+  C ln1.bias                dim
+  C up.weight               2·dim × dim
+  C up.bias                 2·dim
+  C depth.weight            dim × 1 × kernel
+  C depth.bias              dim
+  C ln2.weight              dim
+  C ln2.bias                dim
+  C down.weight             dim × dim
+  C down.bias               dim
   P layers.{j}.ln2.weight   dim
   P layers.{j}.ln2.bias     dim
   P layers.{j}.ff1.weight   ffn × dim
@@ -117,12 +130,13 @@ of `layers` blocks when ntowers is 0:
 `features` is n × c, n starting at `inputs` and c at `channels`, each
 convolution in turn dividing n by its pool, rounding down, and making c its
 `out`. A file holds 2·nconvs + 2 tensors before the stacks and 16·L + 4 for a
-stack of L blocks.
+stack of L blocks, 26·L + 4 with a kernel.
 
 A weight of out × in holds row o's in values from o·in on, which is PyTorch's
 `nn.Linear.weight` as it stands. `convs.{i}.weight` is `nn.Conv2d.weight` over a
 frame image of channels × frames × features, and a norm's `weight` and `bias`
-are `nn.LayerNorm`'s gain and shift.
+are `nn.LayerNorm`'s gain and shift. `conv.depth.weight` is a depthwise
+`nn.Conv1d`'s over the frames, `groups=dim`, as it stands.
 
 A cell net's come in this order, a convolution's weight being `nn.Conv2d`'s
 or `nn.Conv1d`'s as it stands:
@@ -166,18 +180,24 @@ weights to mean the same here. A transformer:
    features from c·n on.
 2. The input layer maps each frame to `dim`.
 3. Each stack starts from the input layer's output h and runs its blocks, each
-   pre-norm: h += o(attend(ln1(h))), then h += ff2(gelu(ff1(ln2(h)))). The stack
-   ends with out(ln(h)).
+   pre-norm: h += o(attend(ln1(h))), with a kernel h += conv(h), then
+   h += ff2(gelu(ff1(ln2(h)))). The stack ends with out(ln(h)).
 4. `attend` splits q(x), k(x) and v(x) into `heads` runs of d = dim/heads
    features, attention head a taking the a-th run. Frame i weighs each frame j
    within `window` of it, on both sides, by the softmax over j of
    q_i·k_j / √d − s_a·|i − j|, with slope s_a = 2^(−8(a+1)/heads) for a from 0,
    and sums their values; the heads' results lie back in their runs. Frames
    past the window weigh nothing, and no position embedding is added.
-5. A norm takes each frame over its `dim` features to (x − mean) /
+5. conv(h) is conv.down(swish(conv.ln2(depth(glu(conv.up(conv.ln1(h))))))):
+   glu takes a frame's 2·dim values to the first dim times the sigmoid of the
+   last (PyTorch's `F.glu`); depth gives channel c at frame t its bias plus the
+   sum over j of weight[c][0][j] × x[c][t + j − kernel/2], the half rounded
+   down and zero past the sequence's ends (`padding=kernel//2`); swish is
+   x·sigmoid(x) (`F.silu`) and sigmoid(x) 1/(1 + e^−x).
+6. A norm takes each frame over its `dim` features to (x − mean) /
    √(variance + 1e−5) × weight + bias, the variance the biased one. The GELU is
    the exact one, 0.5·x·(1 + erf(x/√2)).
-6. A frame's output is its stacks' outputs end to end in order, so its scores
+7. A frame's output is its stacks' outputs end to end in order, so its scores
    lie as `Outputs` lists the heads, tower t computing the next `outputs` of
    them. The scores are raw: no activation follows the output layer.
 
@@ -211,8 +231,10 @@ softmax's exponential, which it takes in float64 and rounds. Its GELU is
 max(x, 0) − a·(Φ(−a) − Φ(−6)) over a = |x| up to 6, the difference two
 polynomials meeting at 2.5: within 4.2e-8 of the exact one below zero and
 2.6e-7 above, where a float32 itself lies up to 2.4e-7 from it, and the same
-bits on every platform. It agrees with a PyTorch model in float32 to rounding
-([agent notes](agent-notes.md)).
+bits on every platform. Its sigmoid is e^−|x| as 2^−k·e^r over r within ln 2/2
+of zero, e^r its series to r^7/7!: within 1.9e-7 of the exact one, relatively,
+below 87 in size, 0 or 1 past it, the same bits on every platform. It agrees
+with a PyTorch model in float32 to rounding ([agent notes](agent-notes.md)).
 
 ## What Load refuses
 
@@ -220,7 +242,7 @@ bits on every platform. It agrees with a PyTorch model in float32 to rounding
 
 - it is at least 8 bytes, and its last 8 are the FNV-1a 64 (offset basis
   0xcbf29ce484222325, prime 0x100000001b3) of every byte before them;
-- the magic is `VIFT`, the version 2 to 6 and the kind 0 or 1;
+- the magic is `VIFT`, the version 2 to 7 and the kind 0 or 1;
 - it has at most 16 convolutions, at most 16 towers, 1 to 64 output heads and
   at most 64 constants;
 - each convolution has `out` and `pool` of 1 or more and odd `time` and `freq`;
@@ -229,8 +251,8 @@ bits on every platform. It agrees with a PyTorch model in float32 to rounding
   `inputs` bins and a cell of them, a frame head besides its cell heads, `read`
   cells from `first` within the cells, each cell head a multiple of `read`,
   the regions' bins within the bins, and each scalar within a frame;
-- `inputs`, `channels`, `features`, `dim`, `heads` and `ffn` are 1 or more, and
-  `dim` a multiple of `heads`;
+- `inputs`, `channels`, `features`, `dim`, `heads` and `ffn` are 1 or more,
+  `dim` a multiple of `heads`, and `kernel` odd or 0;
 - the output heads' names are 1 to 64 bytes and distinct, and each size is 1 or
   more; the constants' names are 1 to 64 bytes and distinct;
 - the tensors are the list above in count, names, ranks and dims, each of at
@@ -266,7 +288,10 @@ towers are added keeps its digest:
 
 The version is the layout's: a change to these bytes bumps it, in
 `fileVersion` and here in one commit, and `Load` reads the versions it knows.
-`Save` writes 6, which added the constants and the bins a cell net's regions
-average; `Load` reads 5, which added a cell net's `long`, 4, which added
-`kind`, 3, which added `channels`, and 2. Every version's magic is `VIFT`, so a
-new magic is a versioned change of its own ([todo](todo.md)).
+A file is written in the oldest version that holds its model, so one of a
+model a version adds nothing to keeps its bytes: `Save` writes 7, which added
+a block's convolution, for a model that has one, and 6 for any other; `Load`
+reads 6, which added the constants and the bins a cell net's regions average,
+5, which added a cell net's `long`, 4, which added `kind`, 3, which added
+`channels`, and 2. Every version's magic is `VIFT`, so a new magic is a
+versioned change of its own ([todo](todo.md)).

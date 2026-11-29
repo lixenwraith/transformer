@@ -46,6 +46,13 @@ that a document now states, and link the document instead.
   on amd64 with AVX2, at `GOAMD64=v3`, on 386 and on arm64. The same scan
   against `math.Erf` in float64 gives the worst error the README and
   [format.md](format.md) state.
+- The sigmoid the block's convolution gates and swishes by is a plain function
+  of the same kind, each product rounded through `float32(...)`, and no kernel
+  runs it yet. The same scan against float64's 1/(1 + exp(−x)), 30 s on four
+  cores, reads its worst, 1.9e-7 relatively below 87 in size (3.2 ulp, at
+  −6.58), and one sum on amd64, at `GOAMD64=v3`, on 386 and on arm64. Go's
+  `min` of a signaling NaN gives other bits on arm64 than on amd64: return a
+  NaN as it came.
 - `geluK`'s polynomials are minimax fits (Lawson's reweighting, 2000 Chebyshev
   nodes) of (Φ(−u) − Φ(−s))/(s − u) over a piece ending at s, weighted by
   u·(s − u), what an error there leaves in the GELU; each coefficient is
@@ -56,12 +63,17 @@ that a document now states, and link the document instead.
 ## The pass
 
 - `Forward` and a `Stream` share each kind's arithmetic (`layer.project`,
-  `attend`, `layer.feed`, `conv.apply`; the cell net's `Forward` is blocks of
-  its stream's pass), so a change to one moves both, and
-  `TestAStreamGivesForwardsOutputs` holds them equal. Its models' biases are
-  set: `NewRandom`'s are zero, and a frame read past the sequence's end as a
-  layer's output over zeros, where the layer's own zero belongs, shows only
-  under a bias.
+  `attend`, `layer.feed`, `conv.apply`, `blockConv`'s `gated`, `depthwise` and
+  `add`; the cell net's `Forward` is blocks of its stream's pass), so a change
+  to one moves both, and `TestAStreamGivesForwardsOutputs` holds them equal.
+  Its models' biases are set: `NewRandom`'s are zero, and a frame read past the
+  sequence's end as a layer's output over zeros, where the layer's own zero
+  belongs, shows only under a bias.
+- `axpy` gives an element the same bits wherever it lies in its slice: every
+  lane and the tail fuse y + w·x on AVX2 and NEON, and the plain loop treats
+  every element alike. `dot` does not, its lanes summing apart, so the block's depthwise
+  convolution runs along a channel's frames through `axpy`, and a stream that
+  cuts a channel's run elsewhere than `Forward` keeps its bits.
 - To hold `Forward`'s bits through a refactor, a scratch module with `replace`
   to the checkout prints a hash of the outputs of several shapes and lengths
   (both kinds, convolutions and towers, lengths under and over a block); build
