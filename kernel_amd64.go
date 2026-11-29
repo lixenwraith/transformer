@@ -33,6 +33,20 @@ func geluWide(x []float32) int {
 	return n
 }
 
+// dotsWide runs dots over x's leading threes of rows in the kernel and returns how many
+func dotsWide(b, w, x, y []float32) int {
+	k := len(w) / len(b)
+	n := len(x) / k / 3 * 3
+	if !avx2FMA || n == 0 {
+		return 0
+	}
+	_, _ = w[len(b)*k-1], y[n*len(b)-1]
+	for q := 0; q < n; q += 3 {
+		dots3AVX2(&b[0], &w[0], &x[q*k], k, len(b), &y[q*len(b)])
+	}
+	return n
+}
+
 func hasAVX2FMA() bool {
 	const fma, osxsave, avx, avx2, xmmYmm = 1 << 12, 1 << 27, 1 << 28, 1 << 5, 6
 	if top, _, _, _ := cpuid(0, 0); top < 7 {
@@ -58,3 +72,6 @@ func axpyAVX2(w float32, x, y *float32, n int)
 
 //go:noescape
 func geluAVX2(x *float32, n int, k *float32)
+
+//go:noescape
+func dots3AVX2(b, w, x *float32, k, rows int, y *float32)

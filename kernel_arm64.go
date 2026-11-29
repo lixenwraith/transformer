@@ -28,6 +28,20 @@ func geluWide(x []float32) int {
 	return n
 }
 
+// dotsWide runs dots over x's leading threes of rows in the kernel and returns how many
+func dotsWide(b, w, x, y []float32) int {
+	k := len(w) / len(b)
+	n := len(x) / k / 3 * 3
+	if n == 0 {
+		return 0
+	}
+	_, _ = w[len(b)*k-1], y[n*len(b)-1]
+	for q := 0; q < n; q += 3 {
+		dots3NEON(&b[0], &w[0], &x[q*k], k, len(b), &y[q*len(b)])
+	}
+	return n
+}
+
 // Go's arm64 targets ARMv8-A, where NEON is mandatory: no detection needed
 
 //go:noescape
@@ -38,3 +52,6 @@ func axpyNEON(w float32, x, y *float32, n int)
 
 //go:noescape
 func geluNEON(x *float32, n int, k *float32)
+
+//go:noescape
+func dots3NEON(b, w, x *float32, k, rows int, y *float32)
