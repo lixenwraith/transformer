@@ -255,8 +255,8 @@ func main() {
   and wasm run the plain loops and agree bit for bit. The GELU alone gives one
   value's bits everywhere: no kernel fuses its multiplies.
 - `Forward` takes every core `GOMAXPROCS` allows; callers running several at
-  once share them. A transformer's stream spreads each write over them too; a
-  cell net's runs on its caller's goroutine ([todo](doc/todo.md)).
+  once share them. A stream spreads each write over them too, a transformer's
+  by its frames and a cell net's by each layer's cells ([todo](doc/todo.md)).
 - A transformer's stream under its reach is a different computation from
   `Forward`, not a rounding of it: how far its outputs lie from `Forward`'s is
   the weights' to say ([todo](doc/todo.md)).

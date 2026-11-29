@@ -177,37 +177,36 @@ func (c *conv) arranged() []float32 {
 // three dots's kernel takes against each load of a weight row
 const patches = 3
 
-// run writes the convolution of in into out's features at frames from to to,
-// output j centred on input feature stride·j and its frames dil apart, the
-// frames past the sequence's T zero, then res added when given, then the GELU
-// when act; w is arranged, and patch holds patches outputs' inputs
-func (c *conv) run(w []float32, in, out, res *rows, from, to, T, stride, dil int, act bool, patch []float32) {
-	span := c.Freq * in.ch
+// run writes units a to b of the convolution of in into out, unit u frame
+// from+u/groups's outputs from feature patches·(u%groups) on, feature j centred
+// on input feature stride·j and its frames dil apart, the frames past the
+// sequence's T zero, then res added when given, then the GELU when act; w is
+// arranged, and patch holds patches outputs' inputs
+func (c *conv) run(w []float32, in, out, res *rows, from, a, b, T, stride, dil int, act bool, patch []float32) {
+	span, groups := c.Freq*in.ch, (out.feats+patches-1)/patches
 	k := c.Time * span
-	for t := from; t < to; t++ {
-		row := out.row(t)
-		for j := out.first; j < out.first+out.feats; j += patches {
-			n := min(patches, out.first+out.feats-j)
-			for q := range n {
-				for dt := range c.Time {
-					seg := patch[q*k+dt*span:][:span]
-					if tt := t + (dt-c.Time/2)*dil; tt >= 0 && tt < T {
-						copy(seg, in.row(tt)[in.from(stride*(j+q)-c.Freq/2):])
-					} else {
-						clear(seg)
-					}
-				}
-			}
-			at := row[out.from(j):][:n*c.Out]
-			dots(c.B, w, patch[:n*k], at)
-			if res != nil {
-				for i, v := range res.row(t)[res.from(j):][:len(at)] {
-					at[i] += v
+	for u := a; u < b; u++ {
+		t, j := from+u/groups, out.first+u%groups*patches
+		n := min(patches, out.first+out.feats-j)
+		for q := range n {
+			for dt := range c.Time {
+				seg := patch[q*k+dt*span:][:span]
+				if tt := t + (dt-c.Time/2)*dil; tt >= 0 && tt < T {
+					copy(seg, in.row(tt)[in.from(stride*(j+q)-c.Freq/2):])
+				} else {
+					clear(seg)
 				}
 			}
 		}
+		at := out.row(t)[out.from(j):][:n*c.Out]
+		dots(c.B, w, patch[:n*k], at)
+		if res != nil {
+			for i, v := range res.row(t)[res.from(j):][:len(at)] {
+				at[i] += v
+			}
+		}
 		if act {
-			geluRow(row[out.from(out.first):out.from(out.first+out.feats)])
+			geluRow(at)
 		}
 	}
 }
@@ -278,9 +277,40 @@ type cellPass struct {
 	input, scalars, reduced, wide, heads, pooled, frame, again, out *rows
 	cells                                                           []*rows // the cells, then as each convolution over them leaves them
 	patch                                                           []float32
+	split                                                           bool      // whether a layer's outputs run across the cores
+	pool                                                            sync.Pool // a patch for each goroutine they run on
 }
 
-func (n *cellNet) pass(int) pass { return n.newPass(n.arrange()) }
+// pass is a stream's, whose layers run across the cores: Forward's blocks
+// already run one a core
+func (n *cellNet) pass(int) pass {
+	p := n.newPass(n.arrange())
+	p.split = true
+	return p
+}
+
+// splitWork is the fewest multiply-adds a goroutine takes of a layer: a split
+// over four cores costs what 2^16 do
+var splitWork = 1 << 18
+
+// conv runs l over frames from to to, a frame's group of patches outputs a
+// unit, across the cores when the pass splits and the work pays for it
+func (p *cellPass) conv(l *conv, in, out, res *rows, from, to, stride, dil int, act bool) {
+	units := (to - from) * ((out.feats + patches - 1) / patches)
+	block := units
+	if p.split {
+		block = max(splitWork/(min(patches, out.feats)*l.Out*l.Time*l.Freq*l.in), 1)
+	}
+	if block >= units || runtime.GOMAXPROCS(0) < 2 {
+		l.run(p.w[l], in, out, res, from, 0, units, p.T, stride, dil, act, p.patch)
+		return
+	}
+	across(units, block, func(a, b int) {
+		patch := p.pool.Get().(*[]float32)
+		l.run(p.w[l], in, out, res, from, a, b, p.T, stride, dil, act, *patch)
+		p.pool.Put(patch)
+	})
+}
 
 // newPass lays out each layer's rows: how far it trails the input, the frames
 // before its last that the layers after it read, and how far back an output reads it
@@ -319,6 +349,10 @@ func (n *cellNet) newPass(w map[*conv][]float32) *cellPass {
 		patch = max(patch, l.Time*l.Freq*l.in)
 	}
 	p.patch = make([]float32, patches*patch)
+	p.pool.New = func() any {
+		s := make([]float32, patches*patch)
+		return &s
+	}
 	return p
 }
 
@@ -397,7 +431,7 @@ func (p *cellPass) advance(y []float32) int {
 	run := func(l *conv, in, out, res *rows, stride, dil int, act bool) {
 		if to := p.upto(out.lag); to > out.made {
 			out.room(to)
-			l.run(p.w[l], in, out, res, out.made, to, p.T, stride, dil, act, p.patch)
+			p.conv(l, in, out, res, out.made, to, stride, dil, act)
 			out.made = to
 		}
 	}

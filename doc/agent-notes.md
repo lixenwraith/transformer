@@ -20,6 +20,10 @@ that a document now states, and link the document instead.
 - Under `-cpu 1,4` the first row a process prints for a `b.Loop` benchmark ran
   at the list's last value, which the tests' loop over `-cpu` left set: run one
   `-cpu` value a process.
+- A cloud container's 4-vCPU Xeon ran near 2.2 GHz (a chain of dependent FMAs,
+  four cycles each) with 2 MB of L2 a core, where the lab's laptop has 256 KB:
+  cell128's near, long and cells weights, 344 KB to 1.4 MB, fit the one and not
+  the other. Runs of one build spread up to 10% there: alternate two builds.
 
 ## Kernels
 
@@ -27,6 +31,11 @@ that a document now states, and link the document instead.
   bias, so 386, wasm and amd64 without AVX2 keep their bits. To check the plain
   path on an AVX2 machine, set `avx2FMA` false in a scratch edit and compare a
   saved file's outputs with main's.
+- `dots` keeps `dot`'s bits by summing each output as `dot` does: four
+  accumulators of eight floats (NEON's of four), 32-float blocks (16) then
+  8-float ones (4) into the first, the same fold, the tail fused into lane 0.
+  AVX2's 16 registers hold three outputs' sums: one weight row against three
+  patches ran cell128 at 276 frames a second, three rows against one at 196.
 - `TestKernelsMatchThePlainLoops` runs the NEON kernels under qemu (above); a
   kernel writing past its slice crashes that run in the runtime rather than
   failing the test. Speed needs a real arm64 device: a `GOOS=linux GOARCH=arm64
@@ -66,10 +75,16 @@ that a document now states, and link the document instead.
   to the checkout prints a hash of the outputs of several shapes and lengths
   (both kinds, convolutions and towers, lengths under and over a block); build
   it on main and on the branch, at `GOMAXPROCS` 1 and 4.
+- A stream's pass runs each layer across the cores (`cellPass.conv`), a frame's
+  three cells a unit; units over all of a step's frames left three cores idle
+  on a layer's last at cell128, 11% slower. `Forward`'s passes run on one
+  goroutine each: one split pass over the sequence ran slower than its blocks.
+  `TestAStreamGivesForwardsOutputs` sets `splitWork` to 0, so tiny shapes split.
 - A cell net's layer starts a block only as far before it as the layers after
   it read (`rows.reach`); starting each a block's whole reach before it cost
   `BenchmarkCellNet` 2 to 5% on one core. Chunks of 8 frames (`cellChunk`) ran
-  slower than 16; 16, 32 and 64 ran alike.
+  slower than 16; 16, 32 and 64 ran alike, but on four cores 64 ran cell32's
+  `Forward`, four passes at once, 14% slower.
 - A planted fault shows a test can fail. Copy the file aside first: `git
   checkout` on it throws away the uncommitted work beside the fault.
 

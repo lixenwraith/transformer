@@ -578,8 +578,11 @@ func streamed(t *testing.T, m *Model, in [][]float32, ahead, wait int, block fun
 // TestAStreamGivesForwardsOutputs: a stream that waits a model's reach gives
 // Forward's outputs bit for bit however its frames are cut, each once the frames
 // it reads are in: a transformer's with convolutions and towers, and a cell
-// net's past Forward's own blocks, their biases not zero.
+// net's past Forward's own blocks, its layers split over the cores to a unit a
+// goroutine, their biases not zero.
 func TestAStreamGivesForwardsOutputs(t *testing.T) {
+	defer func(w int) { splitWork = w }(splitWork)
+	splitWork = 0
 	staged := tiny()
 	staged.Channels = 2
 	staged.Convs = []Conv{{Out: 2, Time: 3, Freq: 3, Pool: 1}, {Out: 3, Time: 1, Freq: 3, Pool: 2}}
