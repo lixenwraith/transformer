@@ -210,6 +210,18 @@ shared caches the cores' weight reads contend for, and the clock a phone holds
 with every core busy. A kernel keeping a weight row in registers across a
 block's frames cuts the reads again.
 
+### Spread a layer norm over the cores
+
+- Priority: P3
+- Affected files: `transformer.go` (`layerNorm.apply`)
+
+A layer norm runs a call's frames on one core, in `Forward` and in a stream's
+write, while the layers beside it run across them: on four cores the norms
+held 0.41 s of a 4.3 s profile of the frame model plain and with a
+convolution of 15 frames, which adds two a block and costs 22% of the frames
+a second on four cores against 19% on one. A frame's norm is its own, so
+`across` over the frames moves no bit.
+
 ### Run a batch of sequences in one call
 
 - Priority: P3
