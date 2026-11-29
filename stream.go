@@ -68,7 +68,7 @@ type transformerPass struct {
 	h             *rows   // as the input layer leaves them
 	towers        []towerPass
 	n, att, o, ff []float32 // a chunk's norms, attention, sums and feed-forward
-	up            []float32 // and a block's convolution's 1×1 to twice the width
+	hid, up       []float32 // and its hidden width, and a block's convolution's 1×1
 }
 
 // towerPass is a tower's blocks and its outputs, kept until every tower's are made
@@ -103,7 +103,8 @@ func (m *transformerNet) reach() int {
 func (m *transformerNet) pass(ahead int) pass {
 	cfg := m.cfg
 	p := &transformerPass{m: m, T: math.MaxInt, towers: make([]towerPass, len(m.towers)),
-		n: make([]float32, passChunk*cfg.Dim), att: make([]float32, passChunk*cfg.Dim), o: make([]float32, passChunk*cfg.Dim), ff: make([]float32, passChunk*cfg.FFN)}
+		n: make([]float32, passChunk*cfg.Dim), att: make([]float32, passChunk*cfg.Dim), o: make([]float32, passChunk*cfg.Dim)}
+	p.ff, p.hid = cfg.feedRoom(passChunk)
 	half := cfg.Kernel / 2
 	if half > 0 {
 		p.up = make([]float32, 2*passChunk*cfg.Dim)
@@ -249,7 +250,7 @@ func (p *transformerPass) block(l *layer, b *blockPass, x *rows) {
 			h[j] = v + p.o[j]
 		}
 		if l.conv == nil {
-			l.feed(h, to-a, p.n, p.ff, p.o)
+			l.feed(h, to-a, p.n, p.ff, p.hid, p.o)
 		} else {
 			b.g.room(to)
 			l.conv.gated(h, to-a, p.n, p.up, b.g.span(a, to))
@@ -268,6 +269,6 @@ func (p *transformerPass) block(l *layer, b *blockPass, x *rows) {
 	b.h.room(to)
 	h := b.h.span(a, to)
 	l.conv.add(p.att, to-a, p.n, p.o, b.a.span(a, to), h)
-	l.feed(h, to-a, p.n, p.ff, p.o)
+	l.feed(h, to-a, p.n, p.ff, p.hid, p.o)
 	b.h.made = to
 }

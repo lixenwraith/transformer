@@ -46,6 +46,7 @@ type Config struct {
     FFN       int        // the feed-forward's width
     Window    int        // frames attended on either side
     Kernel    int        // odd frames of a convolution in each block after its attention, none for none
+    Gate      Gate       // how a block's feed-forward makes its hidden width, GateNone for a GELU
     Towers    []Tower    // stacks over the shared input layer, none for one stack of Layers
     Outputs   []Head     // the output vector's named slices, in order
     Cells     *Cells     // a cell net in place of the transformer, nil for none
@@ -53,6 +54,7 @@ type Config struct {
 }
 
 type Conv struct{ Out, Time, Freq, Pool int } // channels out, an odd kernel of frames by features, a max-pool over features
+type Gate int                                 // GateNone, GateGELU (GeGLU), a row of gates each
 type Tower struct{ Layers, Outputs int }      // its blocks, and how many of the next heads it computes
 type Head struct {
     Name string
@@ -111,7 +113,8 @@ func (s *Stream) Close() [][]float32                   // the rest, the sequence
   side; with `Kernel` a Conformer's convolution, a norm, a 1×1 to twice the
   width gated back by a sigmoid, a depthwise convolution over `Kernel` frames,
   a norm, a swish and a 1×1; then a feed-forward through the GELU x·Φ(x), not
-  its tanh approximation; each added back to its input.
+  its tanh approximation, or with `GateGELU` GeGLU, its first layer twice as
+  wide and one half times the other's GELU; each added back to its input.
   Attention carries ALiBi biases, a slope per head on the frame distance, in
   place of position embeddings, so a model runs over a sequence of any length.
 - **Stacks**: one of `Layers` blocks computing every head, or towers, each a
@@ -169,8 +172,8 @@ the `Config` with the constants its trainer states, every tensor by name with it
 FNV-1a 64 checksum over all of it. `Load` checks the checksum, the version, the
 shape and each tensor's name and dims, and refuses a file that disagrees in any
 of them. A change to the bytes is a new version: `Save` writes 7 for a model
-whose blocks have a convolution and 6 for any other, so a file of 6 keeps its
-bytes, and `Load` reads 2 to 7.
+whose blocks have a convolution or a gate and 6 for any other, so a file of 6
+keeps its bytes, and `Load` reads 2 to 7.
 
 A **digest** (`Model.Digest`) names what some heads read: an FNV-1a 64 over
 the weights their outputs depend on and the sizes their arithmetic takes that

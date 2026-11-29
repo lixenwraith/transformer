@@ -48,37 +48,40 @@ weights, by kind of sound
 Kept, the swish and the gate want a kernel beside `geluWide`, `sigmoid` its
 reference bit for bit; deleted, its commit goes and the reading takes this
 item's place. Its cost at the frame model's shape (`frameShapes`), frames a
-second on a 4-vCPU Xeon with AVX2, medians of five, one `-cpu` a process:
+second on a 4-vCPU Xeon with AVX2, medians of five processes each running the
+three shapes, one `-cpu` a process:
 
 ```
-                            plain    a kernel of 15
-weights                 3,426,199         4,236,183
-reach, frames                 256               284
-least wait, frames              0                28
-Forward, 1 core              3631              2866
-Forward, 4 cores            11220              8336
-stream at its reach, 1       3487              2558
-stream at its reach, 4       6291              4998
-stream waiting 46, 1         3720              2807
-stream waiting 46, 4         7578              5799
+                            plain    a kernel of 15    GeGLU of 682
+weights                 3,426,199         4,236,183       3,425,511
+reach, frames                 256               284             256
+least wait, frames              0                28               0
+Forward, 1 core              3499              2833            3418
+Forward, 4 cores            10631              8310           10556
+stream at its reach, 1       3363              2679            3208
+stream at its reach, 4       6397              4844            6561
+stream waiting 46, 1         3862              2908            3643
+stream waiting 46, 4         7411              5398            7003
 ```
 
 The sigmoid takes 6 ns a value through the plain function, a GELU row 1 in
 the AVX2 kernel: 2,048 a frame, 3.5% of one on one core, a sixth of what the
 convolution adds.
 
-### Offer a gated feed-forward (GeGLU, SwiGLU)
+### Read a gated feed-forward (GeGLU) on a trained model
 
 - Priority: P3
-- Affected files: `config.go` (`Config`), `transformer.go` (`layer`),
-  `kernel_*`, `weights.go`, [format.md](format.md)
+- Affected files: `transformer.go` (`gates`), `weights.go`,
+  [format.md](format.md)
 
-The feed-forward is a layer, a GELU and a layer. A gated one splits the first
-layer's output in two and multiplies one half, through a GELU or a swish, by
-the other: `ff1` twice as wide for the same hidden width, or the hidden width
-two thirds for the same weights. A field on `Config`, its zero today's, names
-the gate; no tensor is added. It lands with the first model trained with it,
-after the convolution above is read, each by itself.
+`Config.Gate` names how a block's feed-forward makes its hidden width, a row
+of `gates`: GeGLU's first layer gives twice it, and one half times the GELU of
+the other is the hidden, no tensor added. SwiGLU would be a row with the swish.
+A hidden width of 682, two thirds of 1024, leaves the frame model 688 weights
+under today's, its cost beside the convolution's above. What decides it is the
+same reading, a frame model trained with it beside one without, each by
+itself; kept, it wants nothing more, and deleted, its commit goes and the
+reading takes this item's place.
 
 ## Position biases
 
@@ -105,7 +108,8 @@ Hz to the rip, 86 a second of audio.
   heads, four layers, a feed-forward of 1024 and a window of 64, over 512
   frames of 316 inputs in two channels into 407 outputs, 9.4 MB a call
   (`plain`), and its blocks as they may grow (`frameShapes`): `conv15` a
-  convolution of 15 frames in each, 4,236,183 weights.
+  convolution of 15 frames in each, 4,236,183 weights, and `geglu682` GeGLU
+  of a hidden width of 682, 3,425,511.
 - `BenchmarkCellNet`: the notes model, 200,055 weights, 32 channels of 271
   inputs, 88 cells, `Long` 3, 9 and 27, 4,532 outputs, over 2584 frames, 30 s.
 - `BenchmarkStream`: their frames through a stream, 43 a write as the rip's

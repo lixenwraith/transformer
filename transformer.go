@@ -204,6 +204,37 @@ type layer struct {
 	q, k, v, o linear
 	conv       *blockConv // nil for a block of attention and a feed-forward alone
 	ff1, ff2   linear
+	gate       Gate
+}
+
+// gates is what each Gate makes of the first layer's outputs u of frames, into
+// their hidden width h, w a frame: how many outputs a hidden unit takes, and
+// the hidden, which where a unit takes one is u itself
+var gates = [...]struct {
+	parts  int
+	hidden func(u, h []float32, w int)
+}{
+	GateNone: {1, func(u, _ []float32, _ int) { geluRow(u) }},
+	GateGELU: {2, func(u, h []float32, w int) {
+		for t := range len(h) / w {
+			a, b := u[2*t*w:][:w], u[(2*t+1)*w:][:w]
+			geluRow(b)
+			for i, v := range a {
+				h[t*w+i] = v * b[i]
+			}
+		}
+	}},
+}
+
+// feedRoom is room for frames of a block's feed-forward, its first layer's
+// outputs and its hidden width, the outputs themselves where a unit takes one
+func (c Config) feedRoom(frames int) (ff, hid []float32) {
+	ff = make([]float32, frames*gates[c.Gate].parts*c.FFN)
+	hid = ff
+	if gates[c.Gate].parts > 1 {
+		hid = make([]float32, frames*c.FFN)
+	}
+	return ff, hid
 }
 
 // blockConv is a block's convolution after its attention: a norm, a 1×1 to twice
@@ -286,15 +317,16 @@ func (l *layer) project(h []float32, frames int, n, q, k, v []float32) {
 	l.v.apply(n, frames, v)
 }
 
-// feed adds to frames of h the feed-forward of its norm; n, ff and o are room
-// for the norm, the feed-forward's width and what it adds
-func (l *layer) feed(h []float32, frames int, n, ff, o []float32) {
+// feed adds to frames of h the feed-forward of its norm; n, ff, hid and o are
+// room for the norm, the first layer's outputs, the hidden width and what it adds
+func (l *layer) feed(h []float32, frames int, n, ff, hid, o []float32) {
 	l.ln2.apply(h, frames, n)
 	l.ff1.apply(n, frames, ff)
+	w := l.ff2.In
 	across(frames, frameBlock, func(lo, hi int) {
-		geluRow(ff[lo*l.ff1.Out : hi*l.ff1.Out])
+		gates[l.gate].hidden(ff[lo*l.ff1.Out:hi*l.ff1.Out], hid[lo*w:hi*w], w)
 	})
-	l.ff2.apply(ff, frames, o)
+	l.ff2.apply(hid, frames, o)
 	for j := range h[:frames*l.ff2.Out] {
 		h[j] += o[j]
 	}
@@ -434,7 +466,7 @@ func newTransformer(cfg Config) net {
 			l := layer{
 				ln1: newLayerNorm(cfg.Dim), ln2: newLayerNorm(cfg.Dim),
 				q: newLinear(cfg.Dim, cfg.Dim), k: newLinear(cfg.Dim, cfg.Dim), v: newLinear(cfg.Dim, cfg.Dim), o: newLinear(cfg.Dim, cfg.Dim),
-				ff1: newLinear(cfg.Dim, cfg.FFN), ff2: newLinear(cfg.FFN, cfg.Dim),
+				ff1: newLinear(cfg.Dim, gates[cfg.Gate].parts*cfg.FFN), ff2: newLinear(cfg.FFN, cfg.Dim), gate: cfg.Gate,
 			}
 			if cfg.Kernel > 0 {
 				l.conv = &blockConv{ln1: newLayerNorm(cfg.Dim), ln2: newLayerNorm(cfg.Dim),
@@ -541,7 +573,7 @@ func (m *transformerNet) forward(frames [][]float32, y []float32) {
 	h, n := make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim)
 	q, k, v, att := make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim)
 	o := make([]float32, T*cfg.Dim)
-	ff := make([]float32, T*cfg.FFN)
+	ff, hid := cfg.feedRoom(T)
 	var u []float32 // a block's convolution's 1×1 to twice the width
 	if cfg.Kernel > 0 {
 		u = make([]float32, 2*T*cfg.Dim)
@@ -564,7 +596,7 @@ func (m *transformerNet) forward(frames [][]float32, y []float32) {
 				c.depthwise(q, 0, 0, T, T, att)
 				c.add(att, T, n, o, h, h)
 			}
-			l.feed(h, T, n, ff, o)
+			l.feed(h, T, n, ff, hid, o)
 		}
 		tw.ln.apply(h, T, n)
 		yt := make([]float32, T*tw.out.Out)

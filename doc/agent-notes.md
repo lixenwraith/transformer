@@ -20,6 +20,9 @@ that a document now states, and link the document instead.
 - Under `-cpu 1,4` the first row a process prints for a `b.Loop` benchmark ran
   at the list's last value, which the tests' loop over `-cpu` left set: run one
   `-cpu` value a process.
+- A 4-vCPU cloud Xeon's figures on four cores spread 15% over five runs and
+  drift 10% between sessions, those on one core 5%: shapes compared are run
+  interleaved, five processes each running every shape once, `-count 1`.
 
 ## Kernels
 

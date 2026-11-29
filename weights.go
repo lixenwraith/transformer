@@ -101,6 +101,9 @@ func (m *transformerNet) path(named []bool) ([]int, []tensor) {
 	for _, c := range m.cfg.Convs {
 		sizes = append(sizes, c.Pool)
 	}
+	if m.cfg.Gate != GateNone { // which gate: two of as many parts have the same dims
+		sizes = append(sizes, int(m.cfg.Gate))
+	}
 	ts, head := m.input(), 0
 	for ti, t := range m.cfg.towers() {
 		rows := named[head : head+t.Outputs]
@@ -369,8 +372,9 @@ func fill(get func() (int, error), ps ...*int) error {
 
 // version is the oldest version of the file that holds the model, so a file of
 // a model that needs nothing newer keeps its bytes: 7 for a block's convolution
+// or its gate
 func (c Config) version() int {
-	if c.Kernel > 0 {
+	if c.Kernel > 0 || c.Gate != GateNone {
 		return fileVersion
 	}
 	return 6
@@ -386,7 +390,7 @@ func saveTransformer(put func(...int), c Config) {
 		put(t.Layers, t.Outputs)
 	}
 	if c.version() >= 7 {
-		put(c.Kernel)
+		put(c.Kernel, int(c.Gate))
 	}
 }
 
@@ -415,7 +419,10 @@ func loadTransformer(get func() (int, error), version int, c *Config) error {
 	if version < 7 {
 		return nil
 	}
-	return fill(get, &c.Kernel)
+	gate := int(c.Gate)
+	err := fill(get, &c.Kernel, &gate)
+	c.Gate = Gate(gate)
+	return err
 }
 
 // sizes are a cell net's sizes in the order the file holds them, Scalars after

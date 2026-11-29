@@ -48,7 +48,8 @@ ntowers    u32         0 to 16, then for each tower:
   layers   u32           its blocks
   outputs  u32           how many output heads it computes, the next ones in order
 kernel     u32         frames of each block's convolution, odd, 0 for none
-                       (version 7 on; none before)
+gate       u32         the feed-forward's gate: 0 none, 1 GeGLU
+                       (both version 7 on; none before)
 ```
 
 A cell net's, `Config.Cells` in this order:
@@ -116,8 +117,8 @@ of `layers` blocks when ntowers is 0:
   C down.bias               dim
   P layers.{j}.ln2.weight   dim
   P layers.{j}.ln2.bias     dim
-  P layers.{j}.ff1.weight   ffn × dim
-  P layers.{j}.ff1.bias     ffn
+  P layers.{j}.ff1.weight   g·ffn × dim                       g: 2 with a gate, else 1
+  P layers.{j}.ff1.bias     g·ffn
   P layers.{j}.ff2.weight   dim × ffn
   P layers.{j}.ff2.bias     dim
   P ln.weight               dim
@@ -181,7 +182,8 @@ weights to mean the same here. A transformer:
 2. The input layer maps each frame to `dim`.
 3. Each stack starts from the input layer's output h and runs its blocks, each
    pre-norm: h += o(attend(ln1(h))), with a kernel h += conv(h), then
-   h += ff2(gelu(ff1(ln2(h)))). The stack ends with out(ln(h)).
+   h += ff2(gelu(ff1(ln2(h)))), or with gate 1 h += ff2(a·gelu(b)), a the first
+   ffn of ff1(ln2(h)) and b the last (GeGLU). The stack ends with out(ln(h)).
 4. `attend` splits q(x), k(x) and v(x) into `heads` runs of d = dim/heads
    features, attention head a taking the a-th run. Frame i weighs each frame j
    within `window` of it, on both sides, by the softmax over j of
@@ -252,7 +254,7 @@ with a PyTorch model in float32 to rounding ([agent notes](agent-notes.md)).
   cells from `first` within the cells, each cell head a multiple of `read`,
   the regions' bins within the bins, and each scalar within a frame;
 - `inputs`, `channels`, `features`, `dim`, `heads` and `ffn` are 1 or more,
-  `dim` a multiple of `heads`, and `kernel` odd or 0;
+  `dim` a multiple of `heads`, `kernel` odd or 0, and `gate` 0 or 1;
 - the output heads' names are 1 to 64 bytes and distinct, and each size is 1 or
   more; the constants' names are 1 to 64 bytes and distinct;
 - the tensors are the list above in count, names, ranks and dims, each of at
@@ -271,11 +273,11 @@ in order; tensor names are not in it, so a stack renamed `towers.0.` when
 towers are added keeps its digest:
 
 - the sizes the heads' arithmetic takes that no tensor's dims state, a u32
-  each: a transformer's `inputs`, `channels`, `heads`, `window` and each
-  convolution's `pool`; a cell net's `inputs`, `channels` and `bins`, then
-  with a cell head `stride`, `first`, `read`, `nlong` and each `long`, and
-  with a frame head `regions`, the pool's first bin and count, `dilation`,
-  `nscalars` and each scalar;
+  each: a transformer's `inputs`, `channels`, `heads`, `window`, each
+  convolution's `pool` and, with one, its `gate`; a cell net's `inputs`,
+  `channels` and `bins`, then with a cell head `stride`, `first`, `read`,
+  `nlong` and each `long`, and with a frame head `regions`, the pool's first
+  bin and count, `dilation`, `nscalars` and each scalar;
 - each tensor their outputs read, in the file's order, as its rank and dims
   (u32 each) and its floats: a transformer's convolutions and input layer and,
   of each stack computing one of them, its blocks, its norm and those heads'
@@ -290,8 +292,8 @@ The version is the layout's: a change to these bytes bumps it, in
 `fileVersion` and here in one commit, and `Load` reads the versions it knows.
 A file is written in the oldest version that holds its model, so one of a
 model a version adds nothing to keeps its bytes: `Save` writes 7, which added
-a block's convolution, for a model that has one, and 6 for any other; `Load`
-reads 6, which added the constants and the bins a cell net's regions average,
-5, which added a cell net's `long`, 4, which added `kind`, 3, which added
-`channels`, and 2. Every version's magic is `VIFT`, so a new magic is a
-versioned change of its own ([todo](todo.md)).
+a block's convolution and its gate, for a model that has either, and 6 for any
+other; `Load` reads 6, which added the constants and the bins a cell net's
+regions average, 5, which added a cell net's `long`, 4, which added `kind`, 3,
+which added `channels`, and 2. Every version's magic is `VIFT`, so a new magic
+is a versioned change of its own ([todo](todo.md)).

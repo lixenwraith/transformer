@@ -32,11 +32,21 @@ type Tower struct {
 	Layers, Outputs int
 }
 
+// Gate is how a block's feed-forward makes its hidden width of its first layer's
+// outputs: GateNone the GELU of each, GateGELU of twice as many, the first half
+// times the GELU of the second (GeGLU)
+type Gate int
+
+const (
+	GateNone Gate = iota
+	GateGELU
+)
+
 // Config is a model's shape: features in and the channels a frame lays end to
-// end (none: one), the convolutions before the input layer, the width, the
-// attention heads, layers and feed-forward width, the frames attended either
-// side, a block's convolution's odd frames (none: none), the towers (none: one
-// stack of Layers) and the output heads; or Cells in place of all between.
+// end (none: one), the convolutions before the input layer, the width, heads,
+// layers and feed-forward width of the blocks, the frames they attend either
+// side, their convolution's odd frames and their gate (none: none), the towers
+// (none: one stack of Layers) and the output heads; or Cells in their place.
 type Config struct {
 	Inputs    int
 	Channels  int
@@ -47,6 +57,7 @@ type Config struct {
 	FFN       int
 	Window    int
 	Kernel    int
+	Gate      Gate
 	Towers    []Tower
 	Outputs   []Head
 	Cells     *Cells
@@ -120,7 +131,7 @@ func (c Config) validateCells() error {
 		return true
 	}
 	switch {
-	case len(c.Convs) > 0 || c.Dim != 0 || c.Heads != 0 || c.Layers != 0 || c.FFN != 0 || c.Window != 0 || c.Kernel != 0 || len(c.Towers) > 0:
+	case len(c.Convs) > 0 || c.Dim != 0 || c.Heads != 0 || c.Layers != 0 || c.FFN != 0 || c.Window != 0 || c.Kernel != 0 || c.Gate != GateNone || len(c.Towers) > 0:
 		return errors.New("transformer: a cell net takes no transformer sizes")
 	case n.Bins < 1 || n.Bins > c.Inputs || n.Reduce < 1 || n.Wide < 1 || n.Cell < 1 || n.Stride < 1 || n.Depth < 0 || n.Read < 1 || n.Regions < 1 || n.Frame < 1 || n.Dilation < 1:
 		return fmt.Errorf("transformer: cell net %+v: a count under one, or more bins than inputs", *n)
@@ -242,6 +253,8 @@ func (c Config) validateTransformer() error {
 		return fmt.Errorf("transformer: width %d is not a multiple of %d heads", c.Dim, c.Heads)
 	case c.Kernel < 0 || c.Kernel%2 == 0 && c.Kernel != 0:
 		return fmt.Errorf("transformer: a block's convolution of %d frames, want an odd count or none", c.Kernel)
+	case c.Gate < 0 || int(c.Gate) >= len(gates):
+		return fmt.Errorf("transformer: gate %d, want one of the %d there are", c.Gate, len(gates))
 	}
 	return nil
 }
