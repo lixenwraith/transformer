@@ -173,35 +173,53 @@ func (c *conv) arranged() []float32 {
 	return w
 }
 
+// patches is how many outputs' inputs run gathers before it dots them: the
+// three dots's kernel takes against each load of a weight row
+const patches = 3
+
 // run writes the convolution of in into out's features at frames from to to,
 // output j centred on input feature stride·j and its frames dil apart, the
 // frames past the sequence's T zero, then res added when given, then the GELU
-// when act; w is arranged, and patch holds a kernel's inputs
+// when act; w is arranged, and patch holds patches outputs' inputs
 func (c *conv) run(w []float32, in, out, res *rows, from, to, T, stride, dil int, act bool, patch []float32) {
 	span := c.Freq * in.ch
-	p := patch[:c.Time*span]
+	k := c.Time * span
 	for t := from; t < to; t++ {
 		row := out.row(t)
-		for j := out.first; j < out.first+out.feats; j++ {
-			for dt := range c.Time {
-				seg := p[dt*span:][:span]
-				if tt := t + (dt-c.Time/2)*dil; tt >= 0 && tt < T {
-					copy(seg, in.row(tt)[in.from(stride*j-c.Freq/2):])
-				} else {
-					clear(seg)
+		for j := out.first; j < out.first+out.feats; j += patches {
+			n := min(patches, out.first+out.feats-j)
+			for q := range n {
+				for dt := range c.Time {
+					seg := patch[q*k+dt*span:][:span]
+					if tt := t + (dt-c.Time/2)*dil; tt >= 0 && tt < T {
+						copy(seg, in.row(tt)[in.from(stride*(j+q)-c.Freq/2):])
+					} else {
+						clear(seg)
+					}
 				}
 			}
-			at := row[out.from(j):][:c.Out]
-			for o := range at {
-				v := dot(c.B[o], w[o*len(p):][:len(p)], p)
-				if res != nil {
-					v += res.row(t)[res.from(j)+o]
+			at := row[out.from(j):][:n*c.Out]
+			dots(c.B, w, patch[:n*k], at)
+			if res != nil {
+				for i, v := range res.row(t)[res.from(j):][:len(at)] {
+					at[i] += v
 				}
-				at[o] = v
 			}
 		}
 		if act {
 			geluRow(row[out.from(out.first):out.from(out.first+out.feats)])
+		}
+	}
+}
+
+// dots writes y[q·len(b)+o] = dot(b[o], w's row o, x's row q), the rows of w
+// and of x len(w)/len(b) long, each sum dot's to the bit: the kernel over x's
+// leading threes, sharing each load of w, and dot over the rest
+func dots(b, w, x, y []float32) {
+	k := len(w) / len(b)
+	for q := dotsWide(b, w, x, y); q < len(x)/k; q++ {
+		for o := range b {
+			y[q*len(b)+o] = dot(b[o], w[o*k:][:k], x[q*k:][:k])
 		}
 	}
 }
@@ -300,7 +318,7 @@ func (n *cellNet) newPass(w map[*conv][]float32) *cellPass {
 	for l := range w {
 		patch = max(patch, l.Time*l.Freq*l.in)
 	}
-	p.patch = make([]float32, patch)
+	p.patch = make([]float32, patches*patch)
 	return p
 }
 

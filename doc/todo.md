@@ -93,8 +93,10 @@ Hz to the rip, 86 a second of audio.
 - `BenchmarkForward`: the frame model, 3,426,199 weights, width 256 in eight
   heads, four layers, a feed-forward of 1024 and a window of 64, over 512
   frames of 316 inputs in two channels into 407 outputs, 9.4 MB a call.
-- `BenchmarkCellNet`: the notes model, 200,055 weights, 32 channels of 271
-  inputs, 88 cells, `Long` 3, 9 and 27, 4,532 outputs, over 2584 frames, 30 s.
+- `BenchmarkCellNet`: the notes models, 32 channels of 271 inputs, 88 cells,
+  `Long` 3, 9 and 27, 4,532 outputs, over 2584 frames, 30 s: `cell32`, the one
+  in use, 200,055 weights, and `cell128`, the size ruled for it, `Reduce` 16,
+  `Wide` 32 and `Cell` 128, 1,145,103.
 - `BenchmarkStream`: their frames through a stream, 43 a write as the rip's
   half second.
 
@@ -125,6 +127,20 @@ runs blocks of the stream's pass, and allocates 6.5 MB a call on one core
 where it took 27.5, 13.4 MB on four where it took 97. On one core it is one
 block, no frame around a block computed again: 3150 frames a second near and
 2310 long, where the blocks gave the table's 2810 and 1910.
+
+The notes models, frames a second on a 4-vCPU Xeon with AVX2 at 2.2 GHz,
+medians of five, one `-cpu` a process, a call allocating the same in both:
+`dot` an output against a cell's patch, then `dots`, a weight row against
+three:
+
+```
+                      dot an output       dots
+                      1 core   4 cores    1 core   4 cores
+Forward, cell32         1208      4016      2058      6580
+Forward, cell128         158       517       276       871
+stream, cell32          1197      1194      2161      2009
+stream, cell128          157       150       274       265
+```
 
 The plain loops ran `BenchmarkForward` a fifth as fast as the kernels, both
 with `math.Erf`: 390 frames a second against 1977 on an earlier Xeon, 421
@@ -177,10 +193,16 @@ cores; where the transformer's write loses its third is unmeasured.
 - Priority: P2
 - Affected files: `cells.go` (`conv.run`), `kernel_*`
 
-On one core the profile gives `dot` 79%, a row's GELU 4% and the loops and
-copies the rest. `dot` reads two floats a multiply, so a kernel of four weight
-rows against one or two patches, which shares its loads, would near double it:
-`conv.run` dots every output channel against one patch.
+`dots` loads a weight row once for three cells' patches, each sum `dot`'s to
+the bit. At cell128 on one Xeon core the profile gave `dot` 90%, near 32%, the
+long three 42%, wide 15% and the cells 8%, and gives the kernel 88%, the
+patches' copies 4% and a row's GELU 2%; three weight rows against one patch
+ran 196 frames a second. What is left: the laptop's reading. Its L1 of 32 KB
+does not hold near's three patches, 32 KB: reading a frame's rows in place
+would hold them in 18 KB where a span is a multiple of 32 floats (near and
+long). Its two load ports run the kernel's 16 loads a 12 multiply-adds at 1.5
+a cycle: two weight rows against three patches in two passes over the row,
+each half of `dot`'s accumulators, load 10.
 
 ### Make a phone's cores beat one at 512 frames
 

@@ -93,6 +93,109 @@ tail:
 done:
 	RET
 
+// FOLD sums a dot's four accumulators into the low lane of the first, as dotNEON's fold
+#define FOLD(v0, v1, v2, v3) \
+	VFADD  v1, v0, v0 \
+	VFADD  v3, v2, v2 \
+	VFADD  v2, v0, v0 \
+	VFADDP v0, v0, v0 \
+	VFADDP v0, v0, v0
+
+// func dots3NEON(b, w, x *float32, k, rows int, y *float32)
+// y[o], y[rows+o] and y[2·rows+o] are dot(b[o], w's row o, x's rows 0, 1 and 2),
+// rows of k, each summed as dotNEON sums it: a load of w serves the three
+TEXT ·dots3NEON(SB), NOSPLIT, $0-48
+	MOVD b+0(FP), R0
+	MOVD w+8(FP), R1
+	MOVD x+16(FP), R2
+	MOVD k+24(FP), R3
+	MOVD rows+32(FP), R4
+	MOVD y+40(FP), R5
+	LSL  $2, R3, R6 // a row of x
+	LSL  $2, R4, R7 // a row of y
+
+row:
+	MOVD  R2, R8
+	ADD   R6, R8, R9
+	ADD   R6, R9, R10
+	MOVD  R3, R11
+	FMOVS (R0), F0 // b[o] in lane 0 of each first sum, the rest zero
+	FMOVS (R0), F4
+	FMOVS (R0), F8
+	VEOR  V1.B16, V1.B16, V1.B16
+	VEOR  V2.B16, V2.B16, V2.B16
+	VEOR  V3.B16, V3.B16, V3.B16
+	VEOR  V5.B16, V5.B16, V5.B16
+	VEOR  V6.B16, V6.B16, V6.B16
+	VEOR  V7.B16, V7.B16, V7.B16
+	VEOR  V9.B16, V9.B16, V9.B16
+	VEOR  V10.B16, V10.B16, V10.B16
+	VEOR  V11.B16, V11.B16, V11.B16
+
+wide:
+	CMP    $16, R11
+	BLT    one
+	VLD1.P 64(R1), [V16.S4, V17.S4, V18.S4, V19.S4]
+	VLD1.P 64(R8), [V20.S4, V21.S4, V22.S4, V23.S4]
+	VLD1.P 64(R9), [V24.S4, V25.S4, V26.S4, V27.S4]
+	VFMLA  V16.S4, V20.S4, V0.S4
+	VFMLA  V17.S4, V21.S4, V1.S4
+	VFMLA  V18.S4, V22.S4, V2.S4
+	VFMLA  V19.S4, V23.S4, V3.S4
+	VLD1.P 64(R10), [V20.S4, V21.S4, V22.S4, V23.S4]
+	VFMLA  V16.S4, V24.S4, V4.S4
+	VFMLA  V17.S4, V25.S4, V5.S4
+	VFMLA  V18.S4, V26.S4, V6.S4
+	VFMLA  V19.S4, V27.S4, V7.S4
+	VFMLA  V16.S4, V20.S4, V8.S4
+	VFMLA  V17.S4, V21.S4, V9.S4
+	VFMLA  V18.S4, V22.S4, V10.S4
+	VFMLA  V19.S4, V23.S4, V11.S4
+	SUB    $16, R11
+	B      wide
+
+one:
+	CMP    $4, R11
+	BLT    fold
+	VLD1.P 16(R1), [V16.S4]
+	VLD1.P 16(R8), [V20.S4]
+	VLD1.P 16(R9), [V21.S4]
+	VLD1.P 16(R10), [V22.S4]
+	VFMLA  V16.S4, V20.S4, V0.S4
+	VFMLA  V16.S4, V21.S4, V4.S4
+	VFMLA  V16.S4, V22.S4, V8.S4
+	SUB    $4, R11
+	B      one
+
+fold:
+	FOLD(V0.S4, V1.S4, V2.S4, V3.S4)
+	FOLD(V4.S4, V5.S4, V6.S4, V7.S4)
+	FOLD(V8.S4, V9.S4, V10.S4, V11.S4)
+
+tail:
+	CBZ     R11, store
+	FMOVS.P 4(R1), F16
+	FMOVS.P 4(R8), F20
+	FMOVS.P 4(R9), F21
+	FMOVS.P 4(R10), F22
+	FMADDS  F20, F0, F16, F0
+	FMADDS  F21, F4, F16, F4
+	FMADDS  F22, F8, F16, F8
+	SUB     $1, R11
+	B       tail
+
+store:
+	FMOVS F0, (R5)
+	ADD   R7, R5, R12
+	FMOVS F4, (R12)
+	ADD   R7, R12, R12
+	FMOVS F8, (R12)
+	ADD   $4, R0
+	ADD   $4, R5
+	SUB   $1, R4
+	CBNZ  R4, row
+	RET
+
 // STEP is one of a polynomial's: p·d, rounded, plus the next coefficient
 #define STEP(d, p) \
 	VFMUL   d, p, p          \

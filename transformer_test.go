@@ -471,8 +471,8 @@ func TestCellNetMatchesItsDefinition(t *testing.T) {
 
 // TestKernelsMatchThePlainLoops: at every length the vector kernels split
 // differently, and from unaligned starts, dot and axpy agree with the plain
-// loops to float32 rounding and a row's GELU with gelu bit for bit, a NaN a
-// NaN, and axpy and the row write nothing outside their slices.
+// loops to float32 rounding, a row's GELU with gelu and dots with dot bit for
+// bit, a NaN a NaN, and axpy, the row and dots write nothing outside their slices.
 func TestKernelsMatchThePlainLoops(t *testing.T) {
 	const u = 0x1p-24
 	a, b := frames(1, 1100, 6)[0], frames(1, 1100, 7)[0]
@@ -482,6 +482,7 @@ func TestKernelsMatchThePlainLoops(t *testing.T) {
 		wide[i] *= 4
 	}
 	wide[7], wide[8], wide[40] = float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))
+	big := frames(1, 6200, 8)[0] // two rows of weights and four of inputs for dots
 	for n := range 1030 {
 		if n > 100 && n != 255 && n != 256 && n != 1023 {
 			continue
@@ -516,6 +517,19 @@ func TestKernelsMatchThePlainLoops(t *testing.T) {
 				if math.Float32bits(g[i]) != math.Float32bits(v) && (g[i] == g[i] || v == v) {
 					t.Fatalf("the GELU of %d from %d, element %d: %g, gelu's %g", n, off, i, g[i], v)
 				}
+			}
+			if n == 0 {
+				continue
+			}
+			ws, xs, out := big[off:][:2*n], big[off+2*n:][:4*n], make([]float32, 9)
+			dots([]float32{s, w}, ws, xs, out[:8])
+			for i, v := range out[:8] {
+				if want := dot([]float32{s, w}[i%2], ws[i%2*n:][:n], xs[i/2*n:][:n]); math.Float32bits(v) != math.Float32bits(want) {
+					t.Fatalf("dots of %d from %d, output %d: %g, dot's %g", n, off, i, v, want)
+				}
+			}
+			if out[8] != 0 {
+				t.Fatalf("dots of %d from %d wrote past its outputs", n, off)
 			}
 		}
 	}
@@ -674,18 +688,29 @@ func BenchmarkKernels(b *testing.B) {
 	}
 }
 
-// BenchmarkCellNet is the cell net's, the rip's notes model of today: 32
-// channels of 271 inputs, 88 cells, long convolutions 3, 9 and 27 frames apart
-// and fifteen heads of 4,532 outputs, 200,055 weights, over 2584 frames, 30 s.
+// BenchmarkCellNet is the cell net's, the rip's notes models: 32 channels of 271
+// inputs, 88 cells, long convolutions 3, 9 and 27 frames apart and fifteen heads
+// of 4,532 outputs, over 2584 frames, 30 s; the one in use, cells of 32 channels
+// and 200,055 weights, and the size ruled for it, of 128 and 1,145,103.
 func BenchmarkCellNet(b *testing.B) {
-	m, in := benchCellNet(b)
-	bench(b, len(in), func() { m.Forward(in) })
+	for _, s := range notesShapes {
+		b.Run(s.name, func(b *testing.B) {
+			m, in := benchCellNet(b, s.reduce, s.wide, s.cell)
+			bench(b, len(in), func() { m.Forward(in) })
+		})
+	}
 }
 
-func benchCellNet(b *testing.B) (*Model, [][]float32) {
+// notesShapes are the channels of the notes models' 1×1, wide and cell convolutions
+var notesShapes = []struct {
+	name               string
+	reduce, wide, cell int
+}{{"cell32", 8, 16, 32}, {"cell128", 16, 32, 128}}
+
+func benchCellNet(b *testing.B, reduce, wide, cell int) (*Model, [][]float32) {
 	cfg := Config{Inputs: 271, Channels: 32, Outputs: []Head{{"pitch", 88}, {"strike", 88}, {"release", 88}, {"velocity", 88}, {"cents", 176},
 		{"pitchfamily", 704}, {"pitchwave", 440}, {"pitchvoice", 2816}, {"onset", 1}, {"drums", 3}, {"voicing", 1}, {"wave", 5}, {"voice", 32}, {"struck", 1}, {"sure", 1}},
-		Cells: &Cells{Bins: 270, Reduce: 8, Wide: 16, WideTime: 3, WideFreq: 39, Cell: 32, CellTime: 7, CellFreq: 3, Stride: 3, Depth: 1, NearTime: 7, NearFreq: 3,
+		Cells: &Cells{Bins: 270, Reduce: reduce, Wide: wide, WideTime: 3, WideFreq: 39, Cell: cell, CellTime: 7, CellFreq: 3, Stride: 3, Depth: 1, NearTime: 7, NearFreq: 3,
 			Long: []int{3, 9, 27}, First: 1, Read: 88, Heads: 8, Regions: 16, Scalars: []int{270, 2438, 4606, 6774}, Frame: 64, FrameTime: 5, AgainTime: 9, Dilation: 2}}
 	m, err := NewRandom(cfg, 1)
 	if err != nil {
@@ -696,16 +721,21 @@ func benchCellNet(b *testing.B) (*Model, [][]float32) {
 
 // BenchmarkStream is the two benchmarks' frames through a stream, 43 a write
 // as the rip's half second: the transformer waiting its reach and waiting 46
-// frames, and the cell net.
+// frames, and the notes models.
 func BenchmarkStream(b *testing.B) {
 	t, tin := benchTransformer(b)
-	c, cin := benchCellNet(b)
-	for _, s := range []struct {
+	type stream struct {
 		name  string
 		m     *Model
 		in    [][]float32
 		ahead int
-	}{{"transformer", t, tin, t.Reach()}, {"transformer-46", t, tin, 46}, {"cells", c, cin, c.Reach()}} {
+	}
+	streams := []stream{{"transformer", t, tin, t.Reach()}, {"transformer-46", t, tin, 46}}
+	for _, s := range notesShapes {
+		c, cin := benchCellNet(b, s.reduce, s.wide, s.cell)
+		streams = append(streams, stream{s.name, c, cin, c.Reach()})
+	}
+	for _, s := range streams {
 		b.Run(s.name, func(b *testing.B) {
 			bench(b, len(s.in), func() {
 				st := s.m.Stream(s.ahead)
