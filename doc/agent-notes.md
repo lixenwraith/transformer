@@ -24,6 +24,9 @@ that a document now states, and link the document instead.
   four cycles each) with 2 MB of L2 a core, where the lab's laptop has 256 KB:
   cell128's near, long and cells weights, 344 KB to 1.4 MB, fit the one and not
   the other. Runs of one build spread up to 10% there: alternate two builds.
+- A 4-vCPU cloud Xeon's figures on four cores spread 15% over five runs and
+  drift 10% between sessions, those on one core 5%: shapes compared are run
+  interleaved, five processes each running every shape once, `-count 1`.
 
 ## Kernels
 
@@ -55,6 +58,13 @@ that a document now states, and link the document instead.
   on amd64 with AVX2, at `GOAMD64=v3`, on 386 and on arm64. The same scan
   against `math.Erf` in float64 gives the worst error the README and
   [format.md](format.md) state.
+- The sigmoid the block's convolution gates and swishes by is a plain function
+  of the same kind, each product rounded through `float32(...)`, and no kernel
+  runs it yet. The same scan against float64's 1/(1 + exp(−x)), 30 s on four
+  cores, reads its worst, 1.9e-7 relatively below 87 in size (3.2 ulp, at
+  −6.58), and one sum on amd64, at `GOAMD64=v3`, on 386 and on arm64. Go's
+  `min` of a signaling NaN gives other bits on arm64 than on amd64: return a
+  NaN as it came.
 - `geluK`'s polynomials are minimax fits (Lawson's reweighting, 2000 Chebyshev
   nodes) of (Φ(−u) − Φ(−s))/(s − u) over a piece ending at s, weighted by
   u·(s − u), what an error there leaves in the GELU; each coefficient is
@@ -65,12 +75,17 @@ that a document now states, and link the document instead.
 ## The pass
 
 - `Forward` and a `Stream` share each kind's arithmetic (`layer.project`,
-  `attend`, `layer.feed`, `conv.apply`; the cell net's `Forward` is blocks of
-  its stream's pass), so a change to one moves both, and
-  `TestAStreamGivesForwardsOutputs` holds them equal. Its models' biases are
-  set: `NewRandom`'s are zero, and a frame read past the sequence's end as a
-  layer's output over zeros, where the layer's own zero belongs, shows only
-  under a bias.
+  `attend`, `layer.feed`, `conv.apply`, `blockConv`'s `gated`, `depthwise` and
+  `add`; the cell net's `Forward` is blocks of its stream's pass), so a change
+  to one moves both, and `TestAStreamGivesForwardsOutputs` holds them equal.
+  Its models' biases are set: `NewRandom`'s are zero, and a frame read past the
+  sequence's end as a layer's output over zeros, where the layer's own zero
+  belongs, shows only under a bias.
+- `axpy` gives an element the same bits wherever it lies in its slice: every
+  lane and the tail fuse y + w·x on AVX2 and NEON, and the plain loop treats
+  every element alike. `dot` does not, its lanes summing apart, so the block's depthwise
+  convolution runs along a channel's frames through `axpy`, and a stream that
+  cuts a channel's run elsewhere than `Forward` keeps its bits.
 - To hold `Forward`'s bits through a refactor, a scratch module with `replace`
   to the checkout prints a hash of the outputs of several shapes and lengths
   (both kinds, convolutions and towers, lengths under and over a block); build
@@ -109,10 +124,12 @@ that a document now states, and link the document instead.
   the checkout: `Load` the file, `Forward` the frames, and take the largest
   difference from PyTorch's outputs.
 - Check two shapes: the trainer's default and one with convolutions and towers
-  (`convs=[(4, 3, 3, 1), (6, 1, 5, 2)], towers=[(2, 2), (3, 7)]` at width 32),
-  which together cover every tensor and both namings. Rounding leaves the
-  largest difference near a millionth of the largest output; one orders of
-  magnitude past that is a mismatch.
+  (`convs=[(4, 3, 3, 1), (6, 1, 5, 2)], towers=[(2, 2), (3, 12)]` at width 32),
+  which together cover every tensor and both namings, each plain, with a
+  block's convolution (`kernel=15`), with the gate (`gate="gelu"`, `ffn=682`
+  at the default) and with both. Rounding leaves the largest difference near a
+  millionth of the largest output, the gate's up to twice the plain's; one
+  orders of magnitude past that is a mismatch.
 - A change to the input checks both shapes again at `channels=2` too, on
   `ripmodels.features(frames, 2)`, the band frames' two planes in dB, over
   three seeds.

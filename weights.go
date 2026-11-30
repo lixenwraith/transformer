@@ -18,7 +18,7 @@ import (
 // Load reads oldestVersion on: a trained file keeps the version it was written in.
 const (
 	fileMagic     = "VIFT"
-	fileVersion   = 6
+	fileVersion   = 7
 	oldestVersion = 2
 	maxName       = 64
 	maxConstants  = 64
@@ -79,6 +79,13 @@ func (m *transformerNet) stack(ti int) []tensor {
 		ts = append(ts, lin(p+"k", &l.k)...)
 		ts = append(ts, lin(p+"v", &l.v)...)
 		ts = append(ts, lin(p+"o", &l.o)...)
+		if c := l.conv; c != nil {
+			ts = append(ts, norm(p+"conv.ln1", &c.ln1)...)
+			ts = append(ts, lin(p+"conv.up", &c.up)...)
+			ts = append(ts, tensor{p + "conv.depth.weight", []int{c.depth.Out, 1, c.depth.In}, c.depth.W}, tensor{p + "conv.depth.bias", []int{c.depth.Out}, c.depth.B})
+			ts = append(ts, norm(p+"conv.ln2", &c.ln2)...)
+			ts = append(ts, lin(p+"conv.down", &c.down)...)
+		}
 		ts = append(ts, norm(p+"ln2", &l.ln2)...)
 		ts = append(ts, lin(p+"ff1", &l.ff1)...)
 		ts = append(ts, lin(p+"ff2", &l.ff2)...)
@@ -93,6 +100,9 @@ func (m *transformerNet) path(named []bool) ([]int, []tensor) {
 	sizes := []int{m.cfg.Inputs, m.cfg.channels(), m.cfg.Heads, m.cfg.Window}
 	for _, c := range m.cfg.Convs {
 		sizes = append(sizes, c.Pool)
+	}
+	if m.cfg.Gate != GateNone { // which gate: two of as many parts have the same dims
+		sizes = append(sizes, int(m.cfg.Gate))
 	}
 	ts, head := m.input(), 0
 	for ti, t := range m.cfg.towers() {
@@ -184,7 +194,7 @@ func (m *Model) Save(w io.Writer) error {
 	}
 	bw.WriteString(fileMagic)
 	cfg := m.cfg
-	ints(fileVersion, cfg.kind(), cfg.Inputs, cfg.channels())
+	ints(cfg.version(), cfg.kind(), cfg.Inputs, cfg.channels())
 	kinds[cfg.kind()].save(ints, cfg)
 	put(uint32(len(cfg.Outputs)))
 	for _, o := range cfg.Outputs {
@@ -360,6 +370,16 @@ func fill(get func() (int, error), ps ...*int) error {
 	return nil
 }
 
+// version is the oldest version of the file that holds the model, so a file of
+// a model that needs nothing newer keeps its bytes: 7 for a block's convolution
+// or its gate
+func (c Config) version() int {
+	if c.Kernel > 0 || c.Gate != GateNone {
+		return fileVersion
+	}
+	return 6
+}
+
 func saveTransformer(put func(...int), c Config) {
 	put(c.Dim, c.Heads, c.Layers, c.FFN, c.Window, len(c.Convs))
 	for _, cv := range c.Convs {
@@ -369,9 +389,12 @@ func saveTransformer(put func(...int), c Config) {
 	for _, t := range c.Towers {
 		put(t.Layers, t.Outputs)
 	}
+	if c.version() >= 7 {
+		put(c.Kernel, int(c.Gate))
+	}
 }
 
-func loadTransformer(get func() (int, error), _ int, c *Config) error {
+func loadTransformer(get func() (int, error), version int, c *Config) error {
 	var n int
 	if err := fill(get, &c.Dim, &c.Heads, &c.Layers, &c.FFN, &c.Window, &n); err != nil || n < 0 || n > 16 {
 		return errors.New("transformer: convolutions")
@@ -393,7 +416,13 @@ func loadTransformer(get func() (int, error), _ int, c *Config) error {
 		}
 		c.Towers = append(c.Towers, t)
 	}
-	return nil
+	if version < 7 {
+		return nil
+	}
+	gate := int(c.Gate)
+	err := fill(get, &c.Kernel, &gate)
+	c.Gate = Gate(gate)
+	return err
 }
 
 // sizes are a cell net's sizes in the order the file holds them, Scalars after

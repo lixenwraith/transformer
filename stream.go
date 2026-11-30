@@ -24,8 +24,9 @@ func (m *Model) Reach() int { return m.net.reach() }
 
 // Stream starts a sequence whose outputs wait for ahead frames after their own.
 // At Reach or more they are Forward's. Under it a transformer's blocks share
-// what its convolutions leave of ahead, each attending that few frames past a
-// frame, the first blocks taking the remainder; a cell net waits its Reach.
+// what its convolutions' half kernels leave of ahead, each attending that few
+// frames past a frame, the first blocks taking the remainder, and under those
+// halves it waits them; a cell net waits its Reach.
 func (m *Model) Stream(ahead int) *Stream { return &Stream{m: m, p: m.net.pass(ahead)} }
 
 // Write takes the sequence's next frames and returns the outputs they complete,
@@ -67,6 +68,7 @@ type transformerPass struct {
 	h             *rows   // as the input layer leaves them
 	towers        []towerPass
 	n, att, o, ff []float32 // a chunk's norms, attention, sums and feed-forward
+	hid, up       []float32 // and its hidden width, and a block's convolution's 1×1
 }
 
 // towerPass is a tower's blocks and its outputs, kept until every tower's are made
@@ -76,17 +78,19 @@ type towerPass struct {
 }
 
 // blockPass is a block's queries over the frames still waiting for those ahead
-// of them, its keys and values over those its attention still reads, and its
-// outputs
+// of them, its keys and values over those its attention still reads, with a
+// convolution the frames attended still waiting for it and its gated inputs over
+// those it still reads, and its outputs
 type blockPass struct {
 	ahead      int // frames its attention reads past a frame
 	q, k, v, h *rows
+	a, g       *rows
 }
 
 func (m *transformerNet) reach() int {
 	r := 0
 	for _, tw := range m.towers {
-		r = max(r, len(tw.layers)*m.cfg.Window)
+		r = max(r, len(tw.layers)*(m.cfg.Window+m.cfg.Kernel/2))
 	}
 	for _, c := range m.convs {
 		r += c.Time / 2
@@ -99,7 +103,12 @@ func (m *transformerNet) reach() int {
 func (m *transformerNet) pass(ahead int) pass {
 	cfg := m.cfg
 	p := &transformerPass{m: m, T: math.MaxInt, towers: make([]towerPass, len(m.towers)),
-		n: make([]float32, passChunk*cfg.Dim), att: make([]float32, passChunk*cfg.Dim), o: make([]float32, passChunk*cfg.Dim), ff: make([]float32, passChunk*cfg.FFN)}
+		n: make([]float32, passChunk*cfg.Dim), att: make([]float32, passChunk*cfg.Dim), o: make([]float32, passChunk*cfg.Dim)}
+	p.ff, p.hid = cfg.feedRoom(passChunk)
+	half := cfg.Kernel / 2
+	if half > 0 {
+		p.up = make([]float32, 2*passChunk*cfg.Dim)
+	}
 	flat := func(lag, keep, width int) *rows { return newRows(lag, keep, passChunk, 0, 1, width, 0) }
 	lag, width := 0, cfg.Inputs*cfg.channels()
 	for i, f := 0, cfg.Inputs; i < len(m.convs); i, f = i+1, f/m.convs[i].Pool {
@@ -111,7 +120,7 @@ func (m *transformerNet) pass(ahead int) pass {
 	first := 0 // the most frames a tower's first block waits for
 	for ti, tw := range m.towers {
 		tp, at := &p.towers[ti], lag
-		spare := max(ahead-lag, 0)
+		spare := max(ahead-lag-len(tw.layers)*half, 0)
 		for i := range tw.layers {
 			a := spare / len(tw.layers)
 			if i < spare%len(tw.layers) {
@@ -123,8 +132,14 @@ func (m *transformerNet) pass(ahead int) pass {
 			} else {
 				tp.blocks[i-1].h.keep = a
 			}
-			tp.blocks = append(tp.blocks, blockPass{ahead: a, q: flat(at, a, cfg.Dim), k: flat(at, cfg.Window+a, cfg.Dim), v: flat(at, cfg.Window+a, cfg.Dim), h: &rows{lag: at + a}})
+			b := blockPass{ahead: a, q: flat(at, a, cfg.Dim), k: flat(at, cfg.Window+a, cfg.Dim), v: flat(at, cfg.Window+a, cfg.Dim)}
 			at += a
+			if half > 0 {
+				b.a, b.g = flat(at, half, cfg.Dim), flat(at, 2*half, cfg.Dim)
+				at += half
+			}
+			b.h = &rows{lag: at}
+			tp.blocks = append(tp.blocks, b)
 		}
 		tp.y = &rows{lag: at}
 		p.lag = max(p.lag, at)
@@ -212,7 +227,8 @@ func (p *transformerPass) advance(y []float32) int {
 }
 
 // block runs a block over the frames its input x now reaches: the queries, keys
-// and values of the new ones, then the frames whose frames ahead are in
+// and values of the new ones, then the frames whose frames ahead are in, through
+// the attention and, with a convolution, once its half kernel after them is too
 func (p *transformerPass) block(l *layer, b *blockPass, x *rows) {
 	if a, to := b.k.made, x.made; to > a {
 		b.q.room(to)
@@ -221,17 +237,38 @@ func (p *transformerPass) block(l *layer, b *blockPass, x *rows) {
 		l.project(x.span(a, to), to-a, p.n, b.q.span(a, to), b.k.span(a, to), b.v.span(a, to))
 		b.q.made, b.k.made, b.v.made = to, to, to
 	}
+	attended := b.h
+	if l.conv != nil {
+		attended = b.a
+	}
+	if a, to := attended.made, p.upto(attended.lag); to > a {
+		p.m.attend(b.q.span(a, to), b.k.buf, b.v.buf, a, to, b.k.base, b.ahead, p.T, p.att)
+		l.o.apply(p.att, to-a, p.o)
+		attended.room(to)
+		h := attended.span(a, to)
+		for j, v := range x.span(a, to) {
+			h[j] = v + p.o[j]
+		}
+		if l.conv == nil {
+			l.feed(h, to-a, p.n, p.ff, p.hid, p.o)
+		} else {
+			b.g.room(to)
+			l.conv.gated(h, to-a, p.n, p.up, b.g.span(a, to))
+			b.g.made = to
+		}
+		attended.made = to
+	}
+	if l.conv == nil {
+		return
+	}
 	a, to := b.h.made, p.upto(b.h.lag)
 	if to <= a {
 		return
 	}
-	p.m.attend(b.q.span(a, to), b.k.buf, b.v.buf, a, to, b.k.base, b.ahead, p.T, p.att)
-	l.o.apply(p.att, to-a, p.o)
+	l.conv.depthwise(b.g.buf, b.g.base, a, to, p.T, p.att)
 	b.h.room(to)
 	h := b.h.span(a, to)
-	for j, v := range x.span(a, to) {
-		h[j] = v + p.o[j]
-	}
-	l.feed(h, to-a, p.n, p.ff, p.o)
+	l.conv.add(p.att, to-a, p.n, p.o, b.a.span(a, to), h)
+	l.feed(h, to-a, p.n, p.ff, p.hid, p.o)
 	b.h.made = to
 }
