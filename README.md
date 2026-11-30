@@ -45,6 +45,8 @@ type Config struct {
     Layers    int        // blocks of the one stack, when there are no Towers
     FFN       int        // the feed-forward's width
     Window    int        // frames attended on either side
+    Kernel    int        // odd frames of a convolution in each block after its attention, none for none
+    Gate      Gate       // how a block's feed-forward makes its hidden width, GateNone for a GELU
     Towers    []Tower    // stacks over the shared input layer, none for one stack of Layers
     Outputs   []Head     // the output vector's named slices, in order
     Cells     *Cells     // a cell net in place of the transformer, nil for none
@@ -52,6 +54,7 @@ type Config struct {
 }
 
 type Conv struct{ Out, Time, Freq, Pool int } // channels out, an odd kernel of frames by features, a max-pool over features
+type Gate int                                 // GateNone, GateGELU (GeGLU), a row of gates each
 type Tower struct{ Layers, Outputs int }      // its blocks, and how many of the next heads it computes
 type Head struct {
     Name string
@@ -107,8 +110,11 @@ func (s *Stream) Close() [][]float32                   // the rest, the sequence
   max-pool over the features.
 - **An input layer**, linear, from a frame's features to the width.
 - **Blocks**, pre-norm: multi-head attention over a window of frames on either
-  side, then a feed-forward through the GELU x·Φ(x), not its tanh
-  approximation, each added back to its input.
+  side; with `Kernel` a Conformer's convolution, a norm, a 1×1 to twice the
+  width gated back by a sigmoid, a depthwise convolution over `Kernel` frames,
+  a norm, a swish and a 1×1; then a feed-forward through the GELU x·Φ(x), not
+  its tanh approximation, or with `GateGELU` GeGLU, its first layer twice as
+  wide and one half times the other's GELU; each added back to its input.
   Attention carries ALiBi biases, a slope per head on the frame distance, in
   place of position embeddings, so a model runs over a sequence of any length.
 - **Stacks**: one of `Layers` blocks computing every head, or towers, each a
@@ -135,20 +141,24 @@ through each layer once, holding of the past what each layer still reads. A
 frame's output comes once the frames it reads after it are in, `Reach` of them:
 
 - a transformer's is each convolution's half kernel of frames and its deepest
-  stack's `Layers` × `Window`: 256 frames for four blocks of window 64, 2.97 s
-  of the rip's 86 frames a second;
+  stack's `Layers` × (`Window` + `Kernel`/2): 256 frames for four blocks of
+  window 64, 2.97 s of the rip's 86 frames a second, and 284 with a
+  convolution of 15 frames in each;
 - a cell net's is its wide convolution's half kernel and the longer of the cell
   path's and the frame path's: 46 frames, 0.53 s, for the rip's notes model
   with `Long` 3, 9 and 27, and 11 without.
 
 `Stream(m.Reach())` gives `Forward`'s outputs bit for bit, however the frames
 are cut into writes. A transformer's stream may wait fewer: `Stream(ahead)`
-under the reach gives each convolution its half kernel and shares the rest
-evenly over each stack's blocks, the first taking what does not divide, a
-block attending that few frames past a frame and `Window` before it: waiting
-46 frames, 0.53 s, the four blocks attend 12, 12, 11 and 11 ahead. Its outputs
-are no longer `Forward`'s, and still the same for any cut. A cell net always
-waits its reach.
+under the reach gives each convolution, before the blocks and in them, its
+half kernel and shares the rest evenly over each stack's blocks, the first
+taking what does not divide, a block attending that few frames past a frame
+and `Window` before it: waiting 46 frames, 0.53 s, the four blocks attend 12,
+12, 11 and 11 ahead, or 5, 5, 4 and 4 beside convolutions of 15 frames. Under
+the convolutions' half kernels it waits them, its blocks attending no frame
+past their own: 28 frames for those four. Its outputs are no longer
+`Forward`'s, and still the same for any cut. A cell net always waits its
+reach.
 
 [doc/format.md](doc/format.md) states the computation exactly, for a trainer to
 match.
@@ -161,8 +171,9 @@ One file is one model: the magic `VIFT`, the format's version, the model's kind,
 the `Config` with the constants its trainer states, every tensor by name with its dims and float32 data, little-endian, and an
 FNV-1a 64 checksum over all of it. `Load` checks the checksum, the version, the
 shape and each tensor's name and dims, and refuses a file that disagrees in any
-of them. A change to the bytes is a new version; `Save` writes 6 and `Load`
-reads 2 to 6.
+of them. A change to the bytes is a new version: `Save` writes 7 for a model
+whose blocks have a convolution or a gate and 6 for any other, so a file of 6
+keeps its bytes, and `Load` reads 2 to 7.
 
 A **digest** (`Model.Digest`) names what some heads read: an FNV-1a 64 over
 the weights their outputs depend on and the sizes their arithmetic takes that
@@ -252,8 +263,8 @@ func main() {
 - Outputs agree across platforms only to float32 rounding: the vector kernels
   (amd64 with AVX2 and FMA, arm64) sum in lanes, and arm64 and amd64 at
   `GOAMD64=v3` fuse the other multiplies and adds. amd64 without AVX2 at v1, 386
-  and wasm run the plain loops and agree bit for bit. The GELU alone gives one
-  value's bits everywhere: no kernel fuses its multiplies.
+  and wasm run the plain loops and agree bit for bit. The GELU and the sigmoid
+  alone give one value's bits everywhere: no kernel fuses their multiplies.
 - `Forward` takes every core `GOMAXPROCS` allows; callers running several at
   once share them. A stream spreads each write over them too, a transformer's
   by its frames and a cell net's by each layer's cells ([todo](doc/todo.md)).
@@ -265,9 +276,9 @@ func main() {
 - `Layers` is ignored when `Towers` are given, and `Heads` counts attention
   heads, not the output heads `Outputs` names. A cell net takes none of the
   transformer's sizes, and its `Cells.Heads` counts the output heads per cell.
-- `Forward` allocates about 8 MB a call over 512 frames at width 256; a hot loop
-  over short sequences pays for it each time. A cell net allocates its
-  rearranged weights and, for each core, the frames of each layer the next
-  still reads, 1 to 2 MB a core at the rip's notes model's shape, and holds no
-  whole-sequence layer. A stream allocates those frames once, and each write
-  its outputs.
+- `Forward` allocates about 9.4 MB a call over 512 frames at width 256, 10.6 with
+  a convolution of 15 frames in each block; a hot loop over short sequences
+  pays for it each time. A cell net allocates its rearranged weights and, for
+  each core, the frames of each layer the next still reads, 1 to 2 MB a core at
+  the rip's notes model's shape, and holds no whole-sequence layer. A stream
+  allocates those frames once, and each write its outputs.

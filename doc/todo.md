@@ -8,7 +8,7 @@ Priorities: P1 is wanted next, P2 is convenient follow-up, and P3 is an idea.
 
 A change to the file's bytes takes the next version: `fileVersion` in
 `weights.go`, the layout and the tensor list in [format.md](format.md), and a
-`Load` that still reads versions 2 to 6. A field a `Config` gains reads zero for
+`Load` that still reads versions 2 to 7. A field a `Config` gains reads zero for
 today's behaviour, so every `Config` literal and every file keeps its meaning.
 
 ## Hardening
@@ -30,44 +30,58 @@ frame does not wholly overwrite. It should refuse both.
 
 ## Blocks
 
-### Put a convolution in a block (a Conformer's)
+### Read a block's convolution (a Conformer's) on a trained model
 
 - Priority: P2
-- Affected files: `config.go` (`Config`), `transformer.go` (`layer`, `forward`),
-  `stream.go` (`transformerPass`), `kernel_*`, `weights.go`,
-  [format.md](format.md)
-
-A block is attention and a feed-forward. A Conformer's has a convolution
-between them: a norm, a 1×1 to twice the width, a gate that halves it, a
-depthwise convolution over an odd count of frames, a norm, a swish, a 1×1, and
-the block's input added back. It hears what lies beside a frame through weights
-of its own, where attention weighs a frame by its distance alone (`slopes`). A
-field on `Config`, its zero no convolution, gives the kernel's frames, and a
-block gains its tensors after the attention's. What it has to settle:
-
-- the norm inside: a Conformer's is over a batch, which a trainer folds into the
-  depthwise weights at export, so a file holds none;
-- a stream: its pass holds the kernel's frames of every block, and a model's
-  reach grows by half a kernel a block;
-- the kernels: the depthwise pass is a `dot` a channel, and the swish wants one
-  beside `geluWide`.
-
-It lands with the first model trained with it and the bench at that model's
-shape, with and without: the rip's frame model is the one that would
-([stapes' todo](https://github.com/lixenwraith/stapes/blob/main/doc/todo.md#give-the-frame-models-blocks-a-convolution-and-a-gated-feed-forward)).
-
-### Offer a gated feed-forward (GeGLU, SwiGLU)
-
-- Priority: P3
-- Affected files: `config.go` (`Config`), `transformer.go` (`layer`),
+- Affected files: `transformer.go` (`blockConv`, `sigmoid`), `stream.go`,
   `kernel_*`, `weights.go`, [format.md](format.md)
 
-The feed-forward is a layer, a GELU and a layer. A gated one splits the first
-layer's output in two and multiplies one half, through a GELU or a swish, by
-the other: `ff1` twice as wide for the same hidden width, or the hidden width
-two thirds for the same weights. A field on `Config`, its zero today's, names
-the gate; no tensor is added. It lands with the first model trained with it,
-after the convolution above is read, each by itself.
+`Config.Kernel` puts a Conformer's convolution after each block's attention
+([format.md](format.md)), its norms over the width, the model's own: a batch's
+running figures would move with the kinds of sound a pass's batches hold, and
+a pass that trains heads alone must leave every other output to the bit. It
+hears what lies beside a frame through weights of its own, where attention
+weighs a frame by its distance alone (`slopes`). What decides it is the rip
+trainer's reading of frame models from no weights, alike in steps and in
+weights, by kind of sound
+([stapes' todo](https://github.com/lixenwraith/stapes/blob/main/doc/todo.md#give-the-frame-models-blocks-a-convolution-and-a-gated-feed-forward)).
+Kept, the swish and the gate want a kernel beside `geluWide`, `sigmoid` its
+reference bit for bit; deleted, its commit goes and the reading takes this
+item's place. Its cost at the frame model's shape (`frameShapes`), frames a
+second on a 4-vCPU Xeon with AVX2, medians of five processes each running the
+three shapes, one `-cpu` a process:
+
+```
+                            plain    a kernel of 15    GeGLU of 682
+weights                 3,426,199         4,236,183       3,425,511
+reach, frames                 256               284             256
+least wait, frames              0                28               0
+Forward, 1 core              3499              2833            3418
+Forward, 4 cores            10631              8310           10556
+stream at its reach, 1       3363              2679            3208
+stream at its reach, 4       6397              4844            6561
+stream waiting 46, 1         3862              2908            3643
+stream waiting 46, 4         7411              5398            7003
+```
+
+The sigmoid takes 6 ns a value through the plain function, a GELU row 1 in
+the AVX2 kernel: 2,048 a frame, 3.5% of one on one core, a sixth of what the
+convolution adds.
+
+### Read a gated feed-forward (GeGLU) on a trained model
+
+- Priority: P3
+- Affected files: `transformer.go` (`gates`), `weights.go`,
+  [format.md](format.md)
+
+`Config.Gate` names how a block's feed-forward makes its hidden width, a row
+of `gates`: GeGLU's first layer gives twice it, and one half times the GELU of
+the other is the hidden, no tensor added. SwiGLU would be a row with the swish.
+A hidden width of 682, two thirds of 1024, leaves the frame model 688 weights
+under today's, its cost beside the convolution's above. What decides it is the
+same reading, a frame model trained with it beside one without, each by
+itself; kept, it wants nothing more, and deleted, its commit goes and the
+reading takes this item's place.
 
 ## Position biases
 
@@ -92,7 +106,10 @@ Hz to the rip, 86 a second of audio.
 
 - `BenchmarkForward`: the frame model, 3,426,199 weights, width 256 in eight
   heads, four layers, a feed-forward of 1024 and a window of 64, over 512
-  frames of 316 inputs in two channels into 407 outputs, 9.4 MB a call.
+  frames of 316 inputs in two channels into 407 outputs, 9.4 MB a call
+  (`plain`), and its blocks as they may grow (`frameShapes`): `conv15` a
+  convolution of 15 frames in each, 4,236,183 weights, and `geglu682` GeGLU
+  of a hidden width of 682, 3,425,511.
 - `BenchmarkCellNet`: the notes models, 32 channels of 271 inputs, 88 cells,
   `Long` 3, 9 and 27, 4,532 outputs, over 2584 frames, 30 s: `cell32`, the one
   in use, 200,055 weights, and `cell128`, the size ruled for it, `Reduce` 16,
@@ -223,6 +240,18 @@ four only draw level. Unmeasured: the A510s' share of a layer's blocks, the
 shared caches the cores' weight reads contend for, and the clock a phone holds
 with every core busy. A kernel keeping a weight row in registers across a
 block's frames cuts the reads again.
+
+### Spread a layer norm over the cores
+
+- Priority: P3
+- Affected files: `transformer.go` (`layerNorm.apply`)
+
+A layer norm runs a call's frames on one core, in `Forward` and in a stream's
+write, while the layers beside it run across them: on four cores the norms
+held 0.41 s of a 4.3 s profile of the frame model plain and with a
+convolution of 15 frames, which adds two a block and costs 22% of the frames
+a second on four cores against 19% on one. A frame's norm is its own, so
+`across` over the frames moves no bit.
 
 ### Run a batch of sequences in one call
 

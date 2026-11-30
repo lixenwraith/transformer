@@ -171,10 +171,142 @@ func geluRow(x []float32) {
 	}
 }
 
+// sigmoid is 1/(1 + e^−x): e^−a over a = |x| as 2^−k·e^r, r = k·ln 2 − a, e^r
+// the series to r^7/7! with every product rounded before its sum, so a kernel's
+// lanes may give these bits; 0 or 1 from a = 87 on, and a NaN stays one
+func sigmoid(x float32) float32 {
+	const log2e, ln2Hi, ln2Lo = 1.4426950408889634, 0.693359375, -2.1219444005469058e-4
+	a := math.Float32frombits(math.Float32bits(x) &^ (1 << 31))
+	if !(a < 87) {
+		if x > 0 {
+			return 1
+		}
+		if x < 0 {
+			return 0
+		}
+		return x // a NaN with the bits it came with, where a min would change them
+	}
+	k := float32(int32(float32(a*log2e) + 0.5))
+	r := float32(k*ln2Hi) - a + float32(k*ln2Lo)
+	p := float32(1.0 / 5040)
+	for _, c := range [...]float32{1.0 / 720, 1.0 / 120, 1.0 / 24, 1.0 / 6, 0.5, 1, 1} {
+		p = float32(p*r) + c
+	}
+	e := float32(p * math.Float32frombits(uint32(127-int32(k))<<23))
+	if x < 0 {
+		return e / (1 + e)
+	}
+	return 1 / (1 + e)
+}
+
 type layer struct {
 	ln1, ln2   layerNorm
 	q, k, v, o linear
+	conv       *blockConv // nil for a block of attention and a feed-forward alone
 	ff1, ff2   linear
+	gate       Gate
+}
+
+// gates is what each Gate makes of the first layer's outputs u of frames, into
+// their hidden width h, w a frame: how many outputs a hidden unit takes, and
+// the hidden, which where a unit takes one is u itself
+var gates = [...]struct {
+	parts  int
+	hidden func(u, h []float32, w int)
+}{
+	GateNone: {1, func(u, _ []float32, _ int) { geluRow(u) }},
+	GateGELU: {2, func(u, h []float32, w int) {
+		for t := range len(h) / w {
+			a, b := u[2*t*w:][:w], u[(2*t+1)*w:][:w]
+			geluRow(b)
+			for i, v := range a {
+				h[t*w+i] = v * b[i]
+			}
+		}
+	}},
+}
+
+// feedRoom is room for frames of a block's feed-forward, its first layer's
+// outputs and its hidden width, the outputs themselves where a unit takes one
+func (c Config) feedRoom(frames int) (ff, hid []float32) {
+	ff = make([]float32, frames*gates[c.Gate].parts*c.FFN)
+	hid = ff
+	if gates[c.Gate].parts > 1 {
+		hid = make([]float32, frames*c.FFN)
+	}
+	return ff, hid
+}
+
+// blockConv is a block's convolution after its attention: a norm, a 1×1 to twice
+// the width, its first half times the sigmoid of its second, a depthwise
+// convolution over an odd count of frames, a norm, a swish and a 1×1
+type blockConv struct {
+	ln1, ln2 layerNorm
+	up, down linear
+	depth    linear // a channel's kernel a row, a weight a frame
+}
+
+// channelBlock is the channels a goroutine takes at once of a depthwise convolution
+const channelBlock = 32
+
+// gated writes into g the depthwise convolution's inputs of frames of h, n and u
+// room for the norm and the 1×1
+func (c *blockConv) gated(h []float32, frames int, n, u, g []float32) {
+	c.ln1.apply(h, frames, n)
+	c.up.apply(n, frames, u)
+	dim := c.down.Out
+	across(frames, frameBlock, func(lo, hi int) {
+		for t := lo; t < hi; t++ {
+			ut, gt := u[2*t*dim:][:2*dim], g[t*dim:][:dim]
+			for i := range gt {
+				gt[i] = ut[i] * sigmoid(ut[dim+i])
+			}
+		}
+	})
+}
+
+// depthwise writes into d frames from to to of the convolution over g, which
+// holds frames from base on: each channel's bias, then its weights in turn times
+// the frames they reach, those before the first or from T on zero, run along a
+// channel by axpy so a frame's bits are the same however the frames are cut
+func (c *blockConv) depthwise(g []float32, base, from, to, T int, d []float32) {
+	dim, k, n := c.depth.Out, c.depth.In, to-from
+	across(dim, channelBlock, func(lo, hi int) {
+		x, y := make([]float32, n+k-1), make([]float32, n)
+		for ch := lo; ch < hi; ch++ {
+			for i := range x {
+				x[i] = 0
+				if s := from - k/2 + i; s >= 0 && s < T {
+					x[i] = g[(s-base)*dim+ch]
+				}
+			}
+			for i := range y {
+				y[i] = c.depth.B[ch]
+			}
+			for j, w := range c.depth.W[ch*k : (ch+1)*k] {
+				axpy(w, x[j:j+n], y)
+			}
+			for i, v := range y {
+				d[i*dim+ch] = v
+			}
+		}
+	})
+}
+
+// add writes into h frames of res plus the rest of the convolution over d, the
+// depthwise's output: the norm, the swish and the 1×1, n and o room for them
+func (c *blockConv) add(d []float32, frames int, n, o, res, h []float32) {
+	c.ln2.apply(d, frames, n)
+	dim := c.down.Out
+	across(frames, frameBlock, func(lo, hi int) {
+		for i, v := range n[lo*dim : hi*dim] {
+			n[lo*dim+i] = v * sigmoid(v)
+		}
+	})
+	c.down.apply(n, frames, o)
+	for j, v := range res[:frames*dim] {
+		h[j] = v + o[j]
+	}
 }
 
 // project writes the queries, keys and values of frames of h, n room for its norm
@@ -185,15 +317,16 @@ func (l *layer) project(h []float32, frames int, n, q, k, v []float32) {
 	l.v.apply(n, frames, v)
 }
 
-// feed adds to frames of h the feed-forward of its norm; n, ff and o are room
-// for the norm, the feed-forward's width and what it adds
-func (l *layer) feed(h []float32, frames int, n, ff, o []float32) {
+// feed adds to frames of h the feed-forward of its norm; n, ff, hid and o are
+// room for the norm, the first layer's outputs, the hidden width and what it adds
+func (l *layer) feed(h []float32, frames int, n, ff, hid, o []float32) {
 	l.ln2.apply(h, frames, n)
 	l.ff1.apply(n, frames, ff)
+	w := l.ff2.In
 	across(frames, frameBlock, func(lo, hi int) {
-		geluRow(ff[lo*l.ff1.Out : hi*l.ff1.Out])
+		gates[l.gate].hidden(ff[lo*l.ff1.Out:hi*l.ff1.Out], hid[lo*w:hi*w], w)
 	})
-	l.ff2.apply(ff, frames, o)
+	l.ff2.apply(hid, frames, o)
 	for j := range h[:frames*l.ff2.Out] {
 		h[j] += o[j]
 	}
@@ -330,11 +463,16 @@ func newTransformer(cfg Config) net {
 		head += t.Outputs
 		tw := tower{ln: newLayerNorm(cfg.Dim), out: newLinear(cfg.Dim, size)}
 		for range t.Layers {
-			tw.layers = append(tw.layers, layer{
+			l := layer{
 				ln1: newLayerNorm(cfg.Dim), ln2: newLayerNorm(cfg.Dim),
 				q: newLinear(cfg.Dim, cfg.Dim), k: newLinear(cfg.Dim, cfg.Dim), v: newLinear(cfg.Dim, cfg.Dim), o: newLinear(cfg.Dim, cfg.Dim),
-				ff1: newLinear(cfg.Dim, cfg.FFN), ff2: newLinear(cfg.FFN, cfg.Dim),
-			})
+				ff1: newLinear(cfg.Dim, gates[cfg.Gate].parts*cfg.FFN), ff2: newLinear(cfg.FFN, cfg.Dim), gate: cfg.Gate,
+			}
+			if cfg.Kernel > 0 {
+				l.conv = &blockConv{ln1: newLayerNorm(cfg.Dim), ln2: newLayerNorm(cfg.Dim),
+					up: newLinear(cfg.Dim, 2*cfg.Dim), depth: newLinear(cfg.Kernel, cfg.Dim), down: newLinear(cfg.Dim, cfg.Dim)}
+			}
+			tw.layers = append(tw.layers, l)
 		}
 		m.towers = append(m.towers, tw)
 	}
@@ -389,7 +527,11 @@ func (m *transformerNet) linears() []*linear {
 		tw := &m.towers[ti]
 		for i := range tw.layers {
 			l := &tw.layers[i]
-			ls = append(ls, &l.q, &l.k, &l.v, &l.o, &l.ff1, &l.ff2)
+			ls = append(ls, &l.q, &l.k, &l.v, &l.o)
+			if c := l.conv; c != nil {
+				ls = append(ls, &c.up, &c.depth, &c.down)
+			}
+			ls = append(ls, &l.ff1, &l.ff2)
 		}
 		ls = append(ls, &tw.out)
 	}
@@ -431,7 +573,11 @@ func (m *transformerNet) forward(frames [][]float32, y []float32) {
 	h, n := make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim)
 	q, k, v, att := make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim)
 	o := make([]float32, T*cfg.Dim)
-	ff := make([]float32, T*cfg.FFN)
+	ff, hid := cfg.feedRoom(T)
+	var u []float32 // a block's convolution's 1×1 to twice the width
+	if cfg.Kernel > 0 {
+		u = make([]float32, 2*T*cfg.Dim)
+	}
 	size := cfg.outputSize()
 	at := 0 // where this tower's heads begin in a frame's output
 	for ti := range m.towers {
@@ -445,7 +591,12 @@ func (m *transformerNet) forward(frames [][]float32, y []float32) {
 			for j := range h {
 				h[j] += o[j]
 			}
-			l.feed(h, T, n, ff, o)
+			if c := l.conv; c != nil { // q and att free until the next block's attention
+				c.gated(h, T, n, u, q)
+				c.depthwise(q, 0, 0, T, T, att)
+				c.add(att, T, n, o, h, h)
+			}
+			l.feed(h, T, n, ff, hid, o)
 		}
 		tw.ln.apply(h, T, n)
 		yt := make([]float32, T*tw.out.Out)
