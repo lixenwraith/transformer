@@ -30,26 +30,26 @@ frame does not wholly overwrite. It should refuse both.
 
 ## Blocks
 
-### Read a block's convolution (a Conformer's) on a trained model
+### Give a block's convolution a kernel of its own
 
 - Priority: P2
-- Affected files: `transformer.go` (`blockConv`, `sigmoid`), `stream.go`,
-  `kernel_*`, `weights.go`, [format.md](format.md)
+- Affected files: `transformer.go` (`blockConv`, `sigmoid`), `kernel_*`,
+  `transformer_test.go` (`frameShapes`)
 
 `Config.Kernel` puts a Conformer's convolution after each block's attention
 ([format.md](format.md)), its norms over the width, the model's own: a batch's
 running figures would move with the kinds of sound a pass's batches hold, and
 a pass that trains heads alone must leave every other output to the bit. It
 hears what lies beside a frame through weights of its own, where attention
-weighs a frame by its distance alone (`slopes`). What decides it is the rip
-trainer's reading of frame models from no weights, alike in steps and in
-weights, by kind of sound
-([stapes' todo](https://github.com/lixenwraith/stapes/blob/main/doc/todo.md#give-the-frame-models-blocks-a-convolution-and-a-gated-feed-forward)).
-Kept, the swish and the gate want a kernel beside `geluWide`, `sigmoid` its
-reference bit for bit; deleted, its commit goes and the reading takes this
-item's place. Its cost at the frame model's shape (`frameShapes`), frames a
-second on a 4-vCPU Xeon with AVX2, medians of five processes each running the
-three shapes, one `-cpu` a process:
+weighs a frame by its distance alone (`slopes`). The rip trainer's reading of
+frame models from no weights, by kind of sound, kept it and GeGLU with it: the
+rip's frame models train with a kernel of 15 and a GeGLU of 682 together
+([stapes' rip training](https://github.com/lixenwraith/stapes/blob/main/doc/rip-training.md#7-the-models)).
+What is left is its cost: the swish and the gate want a kernel beside
+`geluWide`, `sigmoid` its reference bit for bit, and `frameShapes` a shape of
+the two together, 4,235,495 weights, which no benchmark runs. At the frame
+model's shape, frames a second on a 4-vCPU Xeon with AVX2, medians of five
+processes each running the three shapes, one `-cpu` a process:
 
 ```
                             plain    a kernel of 15    GeGLU of 682
@@ -67,21 +67,6 @@ stream waiting 46, 4         7411              5398            7003
 The sigmoid takes 6 ns a value through the plain function, a GELU row 1 in
 the AVX2 kernel: 2,048 a frame, 3.5% of one on one core, a sixth of what the
 convolution adds.
-
-### Read a gated feed-forward (GeGLU) on a trained model
-
-- Priority: P3
-- Affected files: `transformer.go` (`gates`), `weights.go`,
-  [format.md](format.md)
-
-`Config.Gate` names how a block's feed-forward makes its hidden width, a row
-of `gates`: GeGLU's first layer gives twice it, and one half times the GELU of
-the other is the hidden, no tensor added. SwiGLU would be a row with the swish.
-A hidden width of 682, two thirds of 1024, leaves the frame model 688 weights
-under today's, its cost beside the convolution's above. What decides it is the
-same reading, a frame model trained with it beside one without, each by
-itself; kept, it wants nothing more, and deleted, its commit goes and the
-reading takes this item's place.
 
 ## Position biases
 
@@ -107,7 +92,7 @@ Hz to the rip, 86 a second of audio.
 - `BenchmarkForward`: the frame model, 3,426,199 weights, width 256 in eight
   heads, four layers, a feed-forward of 1024 and a window of 64, over 512
   frames of 316 inputs in two channels into 407 outputs, 9.4 MB a call
-  (`plain`), and its blocks as they may grow (`frameShapes`): `conv15` a
+  (`plain`), and each part its blocks take by itself (`frameShapes`): `conv15` a
   convolution of 15 frames in each, 4,236,183 weights, and `geglu682` GeGLU
   of a hidden width of 682, 3,425,511.
 - `BenchmarkCellNet`: the notes models, 32 channels of 271 inputs, 88 cells,
