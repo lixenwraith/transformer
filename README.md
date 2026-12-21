@@ -276,7 +276,7 @@ func main() {
 - `Layers` is ignored when `Towers` are given, and `Heads` counts attention
   heads, not the output heads `Outputs` names. A cell net takes none of the
   transformer's sizes, and its `Cells.Heads` counts the output heads per cell.
-- `Forward` allocates about 9.4 MB a call over 512 frames at width 256, 10.6 with
+- `Forward` allocates about 9.3 MB a call over 512 frames at width 256, 10.3 with
   a convolution of 15 frames in each block; a hot loop over short sequences
   pays for it each time. A cell net allocates its rearranged weights and, for
   each core, the frames of each layer the next still reads, 1 to 2 MB a core at

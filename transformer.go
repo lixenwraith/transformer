@@ -23,17 +23,10 @@ func newLinear(in, out int) linear {
 	return linear{In: in, Out: out, W: make([]float32, out*in), B: make([]float32, out)}
 }
 
-// apply writes x (frames × In) through the layer into y (frames × Out), a
-// weight row at a time for a block of frames
+// apply writes x (frames × In) through the layer into y (frames × Out), each
+// output dot's sum: a weight row against three frames at a time (dots)
 func (l *linear) apply(x []float32, frames int, y []float32) {
-	across(frames, frameBlock, func(lo, hi int) {
-		for o := range l.Out {
-			w := l.W[o*l.In : (o+1)*l.In]
-			for t := lo; t < hi; t++ {
-				y[t*l.Out+o] = dot(l.B[o], w, x[t*l.In:(t+1)*l.In])
-			}
-		}
-	})
+	dots(l.B, l.W, x[:frames*l.In], y[:frames*l.Out])
 }
 
 // dotGeneric is s plus a·b summed in order, the reference the vector kernels
@@ -54,10 +47,19 @@ func axpyGeneric(w float32, x, y []float32) {
 	}
 }
 
-// frameBlock is the frames a transformer's layer takes at once: few enough that a
-// slow core's last block barely delays the rest, enough that a weight row read
-// once serves them
-const frameBlock = 8
+// frameBlock is the most frames a transformer's phase takes at once: two of the
+// threes dots runs a weight row against
+const frameBlock = 2 * patches
+
+// overFrames runs f over frames 0 to n across the cores, in blocks of
+// frameBlock, or of one three where those would leave a core without one
+func overFrames(n int, f func(lo, hi int)) {
+	block := frameBlock
+	if n < frameBlock*runtime.GOMAXPROCS(0) {
+		block = patches
+	}
+	across(n, block, f)
+}
 
 // across hands 0 to n-1 in blocks to up to GOMAXPROCS goroutines, each taking
 // the next block as it finishes one, and to none under two blocks. f must write
@@ -246,23 +248,18 @@ type blockConv struct {
 	depth    linear // a channel's kernel a row, a weight a frame
 }
 
-// channelBlock is the channels a goroutine takes at once of a depthwise convolution
-const channelBlock = 32
-
 // gated writes into g the depthwise convolution's inputs of frames of h, n and u
 // room for the norm and the 1×1
 func (c *blockConv) gated(h []float32, frames int, n, u, g []float32) {
 	c.ln1.apply(h, frames, n)
 	c.up.apply(n, frames, u)
 	dim := c.down.Out
-	across(frames, frameBlock, func(lo, hi int) {
-		for t := lo; t < hi; t++ {
-			ut, gt := u[2*t*dim:][:2*dim], g[t*dim:][:dim]
-			for i := range gt {
-				gt[i] = ut[i] * sigmoid(ut[dim+i])
-			}
+	for t := range frames {
+		ut, gt := u[2*t*dim:][:2*dim], g[t*dim:][:dim]
+		for i := range gt {
+			gt[i] = ut[i] * sigmoid(ut[dim+i])
 		}
-	})
+	}
 }
 
 // depthwise writes into d frames from to to of the convolution over g, which
@@ -271,26 +268,28 @@ func (c *blockConv) gated(h []float32, frames int, n, u, g []float32) {
 // channel by axpy so a frame's bits are the same however the frames are cut
 func (c *blockConv) depthwise(g []float32, base, from, to, T int, d []float32) {
 	dim, k, n := c.depth.Out, c.depth.In, to-from
-	across(dim, channelBlock, func(lo, hi int) {
-		x, y := make([]float32, n+k-1), make([]float32, n)
-		for ch := lo; ch < hi; ch++ {
-			for i := range x {
-				x[i] = 0
-				if s := from - k/2 + i; s >= 0 && s < T {
-					x[i] = g[(s-base)*dim+ch]
-				}
-			}
-			for i := range y {
-				y[i] = c.depth.B[ch]
-			}
-			for j, w := range c.depth.W[ch*k : (ch+1)*k] {
-				axpy(w, x[j:j+n], y)
-			}
-			for i, v := range y {
-				d[i*dim+ch] = v
+	var xs, ys [64]float32 // a channel's frames and outputs, on the stack where a block's fit
+	x, y := xs[:min(n+k-1, len(xs))], ys[:min(n, len(ys))]
+	if n+k-1 > len(xs) {
+		x, y = make([]float32, n+k-1), make([]float32, n)
+	}
+	for ch := range dim {
+		for i := range x {
+			x[i] = 0
+			if s := from - k/2 + i; s >= 0 && s < T {
+				x[i] = g[(s-base)*dim+ch]
 			}
 		}
-	})
+		for i := range y {
+			y[i] = c.depth.B[ch]
+		}
+		for j, w := range c.depth.W[ch*k : (ch+1)*k] {
+			axpy(w, x[j:j+n], y)
+		}
+		for i, v := range y {
+			d[i*dim+ch] = v
+		}
+	}
 }
 
 // add writes into h frames of res plus the rest of the convolution over d, the
@@ -298,11 +297,9 @@ func (c *blockConv) depthwise(g []float32, base, from, to, T int, d []float32) {
 func (c *blockConv) add(d []float32, frames int, n, o, res, h []float32) {
 	c.ln2.apply(d, frames, n)
 	dim := c.down.Out
-	across(frames, frameBlock, func(lo, hi int) {
-		for i, v := range n[lo*dim : hi*dim] {
-			n[lo*dim+i] = v * sigmoid(v)
-		}
-	})
+	for i, v := range n[:frames*dim] {
+		n[i] = v * sigmoid(v)
+	}
 	c.down.apply(n, frames, o)
 	for j, v := range res[:frames*dim] {
 		h[j] = v + o[j]
@@ -323,9 +320,7 @@ func (l *layer) feed(h []float32, frames int, n, ff, hid, o []float32) {
 	l.ln2.apply(h, frames, n)
 	l.ff1.apply(n, frames, ff)
 	w := l.ff2.In
-	across(frames, frameBlock, func(lo, hi int) {
-		gates[l.gate].hidden(ff[lo*l.ff1.Out:hi*l.ff1.Out], hid[lo*w:hi*w], w)
-	})
+	gates[l.gate].hidden(ff[:frames*l.ff1.Out], hid[:frames*w], w)
 	l.ff2.apply(hid, frames, o)
 	for j := range h[:frames*l.ff2.Out] {
 		h[j] += o[j]
@@ -344,50 +339,48 @@ type conv struct {
 // GELU before the pool, and no frame before the first or from T on read
 func (c *conv) apply(x []float32, base, from, to, T, f int, y []float32) {
 	g := f / c.Pool
-	across(to-from, frameBlock, func(lo, hi int) {
-		var whole []float32 // a channel before its pool
-		if c.Pool > 1 {
-			whole = make([]float32, f)
-		}
-		for t := from + lo; t < from+hi; t++ {
-			for o := range c.Out {
-				pooled := y[((t-from)*c.Out+o)*g:][:g]
-				yo := pooled
-				if c.Pool > 1 {
-					yo = whole
-				}
-				for k := range yo {
-					yo[k] = c.B[o]
-				}
-				for i := range c.in {
-					for dt := range c.Time {
-						tt := t + dt - c.Time/2
-						if tt < 0 || tt >= T {
-							continue
-						}
-						xi := x[((tt-base)*c.in+i)*f:][:f]
-						for dk := range c.Freq {
-							w, d := c.W[((o*c.in+i)*c.Time+dt)*c.Freq+dk], dk-c.Freq/2
-							if from, to := max(-d, 0), min(f, f-d); from < to {
-								axpy(w, xi[from+d:to+d], yo[from:to])
-							}
+	var whole []float32 // a channel before its pool
+	if c.Pool > 1 {
+		whole = make([]float32, f)
+	}
+	for t := from; t < to; t++ {
+		for o := range c.Out {
+			pooled := y[((t-from)*c.Out+o)*g:][:g]
+			yo := pooled
+			if c.Pool > 1 {
+				yo = whole
+			}
+			for k := range yo {
+				yo[k] = c.B[o]
+			}
+			for i := range c.in {
+				for dt := range c.Time {
+					tt := t + dt - c.Time/2
+					if tt < 0 || tt >= T {
+						continue
+					}
+					xi := x[((tt-base)*c.in+i)*f:][:f]
+					for dk := range c.Freq {
+						w, d := c.W[((o*c.in+i)*c.Time+dt)*c.Freq+dk], dk-c.Freq/2
+						if from, to := max(-d, 0), min(f, f-d); from < to {
+							axpy(w, xi[from+d:to+d], yo[from:to])
 						}
 					}
-				}
-				geluRow(yo)
-				if c.Pool == 1 {
-					continue
-				}
-				for k := range pooled {
-					m := yo[k*c.Pool]
-					for j := 1; j < c.Pool; j++ {
-						m = max(m, yo[k*c.Pool+j])
-					}
-					pooled[k] = m
 				}
 			}
+			geluRow(yo)
+			if c.Pool == 1 {
+				continue
+			}
+			for k := range pooled {
+				m := yo[k*c.Pool]
+				for j := 1; j < c.Pool; j++ {
+					m = max(m, yo[k*c.Pool+j])
+				}
+				pooled[k] = m
+			}
 		}
-	})
+	}
 }
 
 // tower is a Tower's blocks, final norm and output layer
@@ -556,27 +549,28 @@ func (m *Model) Forward(frames [][]float32) [][]float32 {
 }
 
 func (m *transformerNet) forward(frames [][]float32, y []float32) {
-	T, cfg := len(frames), m.cfg
+	T, cfg, dim := len(frames), m.cfg, m.cfg.Dim
+	phase := func(f func(lo, hi int)) { overFrames(T, f) }
 	per := cfg.Inputs * cfg.channels()
 	x := make([]float32, T*per)
 	for t, f := range frames {
 		copy(x[t*per:], f)
 	}
 	for i, f := 0, cfg.Inputs; i < len(m.convs); i, f = i+1, f/m.convs[i].Pool {
-		c := &m.convs[i]
+		c, in := &m.convs[i], x
 		y := make([]float32, T*c.Out*(f/c.Pool))
-		c.apply(x, 0, 0, T, T, f, y)
+		phase(func(lo, hi int) { c.apply(in, 0, lo, hi, T, f, y[lo*c.Out*(f/c.Pool):]) })
 		x = y
 	}
-	in := make([]float32, T*cfg.Dim)
-	m.in.apply(x, T, in)
-	h, n := make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim)
-	q, k, v, att := make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim), make([]float32, T*cfg.Dim)
-	o := make([]float32, T*cfg.Dim)
+	in := make([]float32, T*dim)
+	phase(func(lo, hi int) { m.in.apply(x[lo*m.in.In:], hi-lo, in[lo*dim:]) })
+	h, n := make([]float32, T*dim), make([]float32, T*dim)
+	q, k, v, att := make([]float32, T*dim), make([]float32, T*dim), make([]float32, T*dim), make([]float32, T*dim)
+	o := make([]float32, T*dim)
 	ff, hid := cfg.feedRoom(T)
 	var u []float32 // a block's convolution's 1×1 to twice the width
 	if cfg.Kernel > 0 {
-		u = make([]float32, 2*T*cfg.Dim)
+		u = make([]float32, 2*T*dim)
 	}
 	size := cfg.outputSize()
 	at := 0 // where this tower's heads begin in a frame's output
@@ -585,26 +579,40 @@ func (m *transformerNet) forward(frames [][]float32, y []float32) {
 		copy(h, in)
 		for i := range tw.layers {
 			l := &tw.layers[i]
-			l.project(h, T, n, q, k, v)
-			m.attend(q, k, v, 0, T, 0, cfg.Window, T, att)
-			l.o.apply(att, T, o)
-			for j := range h {
-				h[j] += o[j]
+			fo, w := l.ff1.Out, l.ff2.In
+			phase(func(lo, hi int) { l.project(h[lo*dim:hi*dim], hi-lo, n[lo*dim:], q[lo*dim:], k[lo*dim:], v[lo*dim:]) })
+			phase(func(lo, hi int) {
+				s, ht := lo*dim, h[lo*dim:hi*dim]
+				m.attend(q[s:], k, v, lo, hi, 0, cfg.Window, T, att[s:])
+				l.o.apply(att[s:], hi-lo, o[s:])
+				for j := range ht {
+					ht[j] += o[s+j]
+				}
+				if c := l.conv; c != nil { // a frame's query is free once it is attended
+					c.gated(ht, hi-lo, n[s:], u[2*s:], q[s:])
+				} else {
+					l.feed(ht, hi-lo, n[s:], ff[lo*fo:], hid[lo*w:], o[s:])
+				}
+			})
+			if c := l.conv; c != nil { // q holds the gated inputs, att the convolution's outputs
+				phase(func(lo, hi int) {
+					s, ht := lo*dim, h[lo*dim:hi*dim]
+					c.depthwise(q, 0, lo, hi, T, att[s:])
+					c.add(att[s:], hi-lo, n[s:], o[s:], ht, ht)
+					l.feed(ht, hi-lo, n[s:], ff[lo*fo:], hid[lo*w:], o[s:])
+				})
 			}
-			if c := l.conv; c != nil { // q and att free until the next block's attention
-				c.gated(h, T, n, u, q)
-				c.depthwise(q, 0, 0, T, T, att)
-				c.add(att, T, n, o, h, h)
+		}
+		out := tw.out.Out
+		yt := make([]float32, T*out)
+		phase(func(lo, hi int) {
+			tw.ln.apply(h[lo*dim:hi*dim], hi-lo, n[lo*dim:])
+			tw.out.apply(n[lo*dim:], hi-lo, yt[lo*out:])
+			for t := lo; t < hi; t++ {
+				copy(y[t*size+at:][:out], yt[t*out:])
 			}
-			l.feed(h, T, n, ff, hid, o)
-		}
-		tw.ln.apply(h, T, n)
-		yt := make([]float32, T*tw.out.Out)
-		tw.out.apply(n, T, yt)
-		for t := range T {
-			copy(y[t*size+at:], yt[t*tw.out.Out:(t+1)*tw.out.Out])
-		}
-		at += tw.out.Out
+		})
+		at += out
 	}
 }
 
@@ -616,40 +624,42 @@ func (m *transformerNet) attend(q, k, v []float32, from, to, base, ahead, T int,
 	cfg := m.cfg
 	dh := cfg.Dim / cfg.Heads
 	scale := float32(1 / math.Sqrt(float64(dh)))
-	across(to-from, frameBlock, func(a, b int) {
-		scores := make([]float32, cfg.Window+ahead+1)
-		for i := from + a; i < from+b; i++ {
-			lo, hi := max(i-cfg.Window, 0), min(i+ahead, T-1)
-			for h := range cfg.Heads {
-				off, at := h*dh, (i-from)*cfg.Dim+h*dh
-				qi := q[at : at+dh]
-				var peak float32 = -math.MaxFloat32
-				for j := lo; j <= hi; j++ {
-					kj := (j-base)*cfg.Dim + off
-					s := dot(0, qi, k[kj:kj+dh])
-					d := i - j
-					if d < 0 {
-						d = -d
-					}
-					s = s*scale - m.slopes[h]*float32(d)
-					scores[j-lo] = s
-					peak = max(peak, s)
+	var room [256]float32 // the scores, on the stack where the window fits
+	scores := room[:min(cfg.Window+ahead+1, len(room))]
+	if cfg.Window+ahead+1 > len(room) {
+		scores = make([]float32, cfg.Window+ahead+1)
+	}
+	for i := from; i < to; i++ {
+		lo, hi := max(i-cfg.Window, 0), min(i+ahead, T-1)
+		for h := range cfg.Heads {
+			off, at := h*dh, (i-from)*cfg.Dim+h*dh
+			qi := q[at : at+dh]
+			var peak float32 = -math.MaxFloat32
+			for j := lo; j <= hi; j++ {
+				kj := (j-base)*cfg.Dim + off
+				s := dot(0, qi, k[kj:kj+dh])
+				d := i - j
+				if d < 0 {
+					d = -d
 				}
-				var sum float32
-				for j := lo; j <= hi; j++ {
-					e := float32(math.Exp(float64(scores[j-lo] - peak)))
-					scores[j-lo] = e
-					sum += e
-				}
-				oi := out[at : at+dh]
-				clear(oi)
-				for j := lo; j <= hi; j++ {
-					vj := (j-base)*cfg.Dim + off
-					axpy(scores[j-lo]/sum, v[vj:vj+dh], oi)
-				}
+				s = s*scale - m.slopes[h]*float32(d)
+				scores[j-lo] = s
+				peak = max(peak, s)
+			}
+			var sum float32
+			for j := lo; j <= hi; j++ {
+				e := float32(math.Exp(float64(scores[j-lo] - peak)))
+				scores[j-lo] = e
+				sum += e
+			}
+			oi := out[at : at+dh]
+			clear(oi)
+			for j := lo; j <= hi; j++ {
+				vj := (j-base)*cfg.Dim + off
+				axpy(scores[j-lo]/sum, v[vj:vj+dh], oi)
 			}
 		}
-	})
+	}
 }
 
 // Slice is the part of a Forward output that one head wrote, nil for a head

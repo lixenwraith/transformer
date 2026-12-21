@@ -789,11 +789,11 @@ func TestAStreamCutShortAttendsOnlyTheFramesItWaits(t *testing.T) {
 	}
 }
 
-// BenchmarkForward is the baseline for performance work, the rip's frame model
-// of today: 3.4 million weights, width 256 in eight heads, four layers, a
-// feed-forward of 1024 and a window of 64 frames either side, run over 512
-// frames of 316 inputs in two channels into 407 outputs, on GOMAXPROCS cores
-// (-cpu sets them); and its blocks grown as frameShapes has them.
+// BenchmarkForward is the baseline for performance work, the frame model plain:
+// 3.4 million weights, width 256 in eight heads, four layers, a feed-forward of
+// 1024 and a window of 64 frames either side, run over 512 frames of 316 inputs
+// in two channels into 407 outputs, on GOMAXPROCS cores (-cpu sets them); and
+// its blocks grown as frameShapes has them, the rip's the last.
 func BenchmarkForward(b *testing.B) {
 	for _, s := range frameShapes {
 		b.Run(s.name, func(b *testing.B) {
@@ -803,13 +803,14 @@ func BenchmarkForward(b *testing.B) {
 	}
 }
 
-// frameShapes is the frame model of today and its blocks as they may grow: a
-// convolution of 15 frames after each attention, and GeGLU at a hidden width
-// that leaves the weights near today's
+// frameShapes is the frame model plain and its blocks grown: a convolution of 15
+// frames after each attention, GeGLU at a hidden width that leaves the weights
+// near the plain's, and the two together, the rip's frame model
 var frameShapes = []struct {
 	name string
 	grow func(*Config)
-}{{"plain", func(*Config) {}}, {"conv15", func(c *Config) { c.Kernel = 15 }}, {"geglu682", func(c *Config) { c.Gate, c.FFN = GateGELU, 682 }}}
+}{{"plain", func(*Config) {}}, {"conv15", func(c *Config) { c.Kernel = 15 }}, {"geglu682", func(c *Config) { c.Gate, c.FFN = GateGELU, 682 }},
+	{"conv15-geglu682", func(c *Config) { c.Kernel, c.Gate, c.FFN = 15, GateGELU, 682 }}}
 
 func benchTransformer(b *testing.B, grow func(*Config)) (*Model, [][]float32) {
 	cfg := Config{Inputs: 316, Channels: 2, Dim: 256, Heads: 8, Layers: 4, FFN: 1024, Window: 64, Outputs: []Head{{"y", 407}}}

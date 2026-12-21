@@ -27,6 +27,11 @@ that a document now states, and link the document instead.
 - A 4-vCPU cloud Xeon's figures on four cores spread 15% over five runs and
   drift 10% between sessions, those on one core 5%: shapes compared are run
   interleaved, five processes each running every shape once, `-count 1`.
+- On a processor of fast and small cores (a Core Ultra 9 290HX: 8 and 16) a
+  small core runs the kernels at 0.55 to 0.75 of a fast one, and on a shared
+  machine a process lands where it may: one or two threads read bimodally, and
+  two read slower than one. Compare one or four threads pinned by `taskset` to
+  one kind of core, the builds' order turned each round.
 
 ## Kernels
 
@@ -95,6 +100,21 @@ that a document now states, and link the document instead.
   on a layer's last at cell128, 11% slower. `Forward`'s passes run on one
   goroutine each: one split pass over the sequence ran slower than its blocks.
   `TestAStreamGivesForwardsOutputs` sets `splitWork` to 0, so tiny shapes split.
+- A transformer's block runs in three phases over blocks of frames, in
+  `Forward` and a stream alike: the norm and the projections; the attention, its
+  output and the gate or the feed-forward; the depthwise convolution, kept to the
+  bit by `axpy` whatever block a frame lies in, and the feed-forward. Each layer
+  split apart, some 54 splits a write, left a stream of 43-frame writes no faster
+  on twenty threads than on one.
+- A linear layer runs `dots`, the frames its patches, so a phase's blocks are six
+  frames, two threes, or three where six would leave a goroutine none: blocks of
+  eight left two frames to `dot`, each reading every weight row again, and blocks
+  of three cost one thread 6% where they gave a 43-frame write 9% on eight
+  threads and 20% on twenty.
+- Streams run side by side need no bound on their goroutines: eight recordings
+  heard at once on eight threads, each stream split over every core, ran as fast
+  as with each bounded to one goroutine (9.3 against 9.8 s), and 32 by eight
+  workers too (35.6 against 36.0 s); the scheduler interleaves the splits.
 - A cell net's layer starts a block only as far before it as the layers after
   it read (`rows.reach`); starting each a block's whole reach before it cost
   `BenchmarkCellNet` 2 to 5% on one core. Chunks of 8 frames (`cellChunk`) ran
