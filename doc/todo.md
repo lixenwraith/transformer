@@ -33,8 +33,7 @@ frame does not wholly overwrite. It should refuse both.
 ### Give a block's convolution a kernel of its own
 
 - Priority: P2
-- Affected files: `transformer.go` (`blockConv`, `sigmoid`), `kernel_*`,
-  `transformer_test.go` (`frameShapes`)
+- Affected files: `transformer.go` (`blockConv`, `sigmoid`), `kernel_*`
 
 `Config.Kernel` puts a Conformer's convolution after each block's attention
 ([format.md](format.md)), its norms over the width, the model's own: a batch's
@@ -46,8 +45,7 @@ frame models from no weights, by kind of sound, kept it and GeGLU with it: the
 rip's frame models train with a kernel of 15 and a GeGLU of 682 together
 ([stapes' rip training](https://github.com/lixenwraith/stapes/blob/main/doc/rip-training.md#7-the-models)).
 What is left is its cost: the swish and the gate want a kernel beside
-`geluWide`, `sigmoid` its reference bit for bit, and `frameShapes` a shape of
-the two together, 4,235,495 weights, which no benchmark runs. At the frame
+`geluWide`, `sigmoid` its reference bit for bit. At the frame
 model's shape, frames a second on a 4-vCPU Xeon with AVX2, medians of five
 processes each running the three shapes, one `-cpu` a process:
 
@@ -66,7 +64,9 @@ stream waiting 46, 4         7411              5398            7003
 
 The sigmoid takes 6 ns a value through the plain function, a GELU row 1 in
 the AVX2 kernel: 2,048 a frame, 3.5% of one on one core, a sixth of what the
-convolution adds.
+convolution adds. A minute of mixed music heard through the rip's two models on
+one fast core of a Core Ultra 9 290HX spends 0.6% of its time in it, 5% of the
+frame model's.
 
 ## Position biases
 
@@ -91,20 +91,50 @@ Hz to the rip, 86 a second of audio.
 
 - `BenchmarkForward`: the frame model, 3,426,199 weights, width 256 in eight
   heads, four layers, a feed-forward of 1024 and a window of 64, over 512
-  frames of 316 inputs in two channels into 407 outputs, 9.4 MB a call
-  (`plain`), and each part its blocks take by itself (`frameShapes`): `conv15` a
-  convolution of 15 frames in each, 4,236,183 weights, and `geglu682` GeGLU
-  of a hidden width of 682, 3,425,511.
+  frames of 316 inputs in two channels into 407 outputs (`plain`), and its
+  blocks grown (`frameShapes`): `conv15` a convolution of 15 frames in each,
+  4,236,183 weights, `geglu682` GeGLU of a hidden width of 682, 3,425,511, and
+  the two together, the rip's, 4,235,495 (`conv15-geglu682`).
 - `BenchmarkCellNet`: the notes models, 32 channels of 271 inputs, 88 cells,
-  `Long` 3, 9 and 27, 4,532 outputs, over 2584 frames, 30 s: `cell32`, the one
-  in use, 200,055 weights, and `cell128`, the size ruled for it, `Reduce` 16,
-  `Wide` 32 and `Cell` 128, 1,145,103.
+  `Long` 3, 9 and 27, 4,532 outputs, over 2584 frames, 30 s: `cell32`, 200,055
+  weights, and `cell128`, the rip's, `Reduce` 16, `Wide` 32 and `Cell` 128,
+  1,145,103.
 - `BenchmarkStream`: their frames through a stream, 43 a write as the rip's
   half second.
 
-Their figures on a 4-core i7-7700HQ laptop wait for it to be quiet: beside a
-GPU training a run spread up to fourfold, one core's `Forward` alone holding,
-1,683 frames a second (five runs, 1,626 to 1,764). The table is the shapes
+On a Core Ultra 9 290HX, 8 fast cores and 16 small, the rip's shapes, frames a
+second, medians of three processes, one `-cpu` a process, another job of eight
+threads beside them, the builds alternated: before a block's phases and the
+linear layers' `dots`, and after. Pinned by `taskset` to a fast core, a small
+one, and four of each; a small core runs the kernels at 0.55 to 0.75 of a fast.
+
+```
+                                       1       2       4       8      16      20
+Forward, conv15-geglu682 before     4355    4651    5863    7138    6766    6510
+                         after      5894    6222   12363   14389   15350   15304
+Forward, plain           before     5516    4076    6743    9405   11081   10517
+                         after      6692    7623   12017   16959   21277   22118
+stream at its reach      before     3935    2904    3850    3887    4144    4036
+                         after      5569    5103    5824    7954    7536    7450
+stream waiting 46        before     4187    3164    4280    4033    3743    4150
+                         after      6446    4291    7011    8326    8474    8284
+Forward, cell128         before      528     827    1440    2368    2851    3017
+stream, cell128          before      532     592     715     985    1107    1102
+
+                                   a fast  a small   4 fast  4 small
+Forward, conv15-geglu682 before      4403     2617    10980     8213
+                         after       5960     3941    19975    12956
+stream at its reach      before      4206     2509     5001     3255
+                         after       5394     3675     7861     6293
+Forward, cell128         before       543      305     1663      888
+                         after        533      300     1520      883
+stream, cell128          before       557      307     1948      982
+                         after        543      308     1712      971
+```
+
+A call allocates less after: at one thread the frame model's `Forward` 12.4 MB
+where it took 12.7, the plain 9.3 where 9.4, the frame model's stream 5.8 where
+6.2. The cell net's arithmetic is as before. The next table is the shapes
 before, a frame model of 230 inputs into 318 outputs and a notes model of 16
 channels of 214, 71 cells and 318 outputs, near and with `Long`, frames a second
 on a 4-vCPU Xeon with AVX2, medians of five, one `-cpu` a process, with the GELU
@@ -188,16 +218,18 @@ stream does, so the weights expect it.
 - Priority: P3
 - Affected files: `cells.go` (`cellPass`), `stream.go`
 
-A cell net's stream splits each layer over the cores, a frame's three cells a
-unit and a goroutine at least `splitWork`: four cores run cell128 at 966 frames
-a second (above). What is left: at cell32 the inputs' and the heads' copies and
-the regions' averages stay on one goroutine, 55 µs a frame, a third of four
-cores' time; chunks of 64 frames, a write a step, ran four cores 11% faster at
-cell32 and 6% at cell128 for 6 and 16 MB more a stream, a step of near at
-cell128 touching 5.6 MB where 16 frames touch 3.1, against the laptop's 6 MB
-L3; and a transformer's write, which hands four cores eleven frames of 43 each,
-7760 frames a second against `Forward`'s 12490 over 512, loses its third
-unmeasured.
+A transformer's write runs each block in its three phases, each split over the
+frames, and a cell net's splits each layer, a frame's three cells a unit and a
+goroutine at least `splitWork`. On the Core Ultra 9 (above) the frame model's
+43-frame writes gain 1.4-fold from one thread to eight and nothing past, where
+its `Forward` over 512 gains 2.4-fold: each of a write's 14 phases waits for
+its last block and wakes its goroutines again. The cell net's stream gains
+1.9-fold from one thread to eight, its `Forward` 4.5-fold. What is left: at cell32 the
+inputs' and the heads' copies and the regions' averages stay on one goroutine,
+55 µs a frame, a third of four cores' time; chunks of 64 frames, a write a
+step, ran four cores 11% faster at cell32 and 6% at cell128 for 6 and 16 MB
+more a stream, a step of near at cell128 touching 5.6 MB where 16 frames touch
+3.1.
 
 ### Make the cell net's pass cheaper
 
@@ -208,12 +240,15 @@ unmeasured.
 the bit. At cell128 on one Xeon core the profile gave `dot` 90%, near 32%, the
 long three 42%, wide 15% and the cells 8%, and gives the kernel 88%, the
 patches' copies 4% and a row's GELU 2%; three weight rows against one patch
-ran 196 frames a second. What is left: the laptop's reading. Its L1 of 32 KB
-does not hold near's three patches, 32 KB: reading a frame's rows in place
-would hold them in 18 KB where a span is a multiple of 32 floats (near and
-long). Its two load ports run the kernel's 16 loads a 12 multiply-adds of
-eight at 1.5 a cycle: two weight rows against three patches in two passes over
-the row, each half of `dot`'s accumulators, load 10.
+ran 196 frames a second. A minute of mixed music heard through the rip's two
+models on one fast core of a Core Ultra 9 290HX spends 79% of its time in the
+notes model, 71% in the kernel; a small core runs cell128 at 0.55 of a fast
+one, 301 frames a second against 544. What is left: a small core's L1 of 32 KB
+does not hold near's three patches, 32 KB, where a fast core's 48 KB does:
+reading a frame's rows in place would hold them in 18 KB where a span is a
+multiple of 32 floats (near and long). Two load ports run the kernel's 16 loads
+a 12 multiply-adds of eight at 1.5 a cycle: two weight rows against three
+patches in two passes over the row, each half of `dot`'s accumulators, load 10.
 
 ### Make a phone's cores beat one at 512 frames
 
@@ -226,25 +261,15 @@ shared caches the cores' weight reads contend for, and the clock a phone holds
 with every core busy. A kernel keeping a weight row in registers across a
 block's frames cuts the reads again.
 
-### Spread a layer norm over the cores
-
-- Priority: P3
-- Affected files: `transformer.go` (`layerNorm.apply`)
-
-A layer norm runs a call's frames on one core, in `Forward` and in a stream's
-write, while the layers beside it run across them: on four cores the norms
-held 0.41 s of a 4.3 s profile of the frame model plain and with a
-convolution of 15 frames, which adds two a block and costs 22% of the frames
-a second on four cores against 19% on one. A frame's norm is its own, so
-`across` over the frames moves no bit.
-
 ### Run a batch of sequences in one call
 
 - Priority: P3
 - Affected files: `transformer.go` (`Forward`, `linear.apply`)
 
 A `Model` holds no scratch and `Forward` allocates its buffers each call, so
-goroutines over sequences work today, each reading every weight on its own. A
+goroutines over sequences work today, each reading every weight on its own:
+eight 20-second recordings heard at once through the rip's two models on eight
+threads of the Core Ultra 9 took 9.3 s where one after another took 18.7. A
 batch call over several sequences reads each weight row once for all of them:
 `linear.apply`'s loop over frames becomes one over the batch's frames, and
 `attend` keeps each sequence to itself. A workspace kept across calls would cut
