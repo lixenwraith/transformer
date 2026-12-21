@@ -171,6 +171,9 @@ func (p *transformerPass) write(frames [][]float32, y []float32) int {
 	return made
 }
 
+// phase runs f over a call's frames 0 to n in blocks across the cores
+func (p *transformerPass) phase(n int, f func(lo, hi int)) { overFrames(n, f) }
+
 func (p *transformerPass) close(y []float32) int {
 	made := 0
 	for p.T = p.in; p.done < p.T; {
@@ -189,17 +192,19 @@ func (p *transformerPass) advance(y []float32) int {
 	m, cfg := p.m, p.m.cfg
 	x := p.x[0]
 	for i, f := 0, cfg.Inputs; i < len(m.convs); i, f = i+1, f/m.convs[i].Pool {
-		out := p.x[i+1]
+		c, in, out := &m.convs[i], x, p.x[i+1]
 		if a, to := out.made, p.upto(out.lag); to > a {
 			out.room(to)
-			m.convs[i].apply(x.buf, x.base, a, to, p.T, f, out.span(a, to))
+			ys := out.span(a, to)
+			p.phase(to-a, func(lo, hi int) { c.apply(in.buf, in.base, a+lo, a+hi, p.T, f, ys[lo*out.width:]) })
 			out.made = to
 		}
 		x = out
 	}
 	if a, to := p.h.made, x.made; to > a {
 		p.h.room(to)
-		m.in.apply(x.span(a, to), to-a, p.h.span(a, to))
+		xs, hs := x.span(a, to), p.h.span(a, to)
+		p.phase(to-a, func(lo, hi int) { m.in.apply(xs[lo*x.width:], hi-lo, hs[lo*cfg.Dim:]) })
 		p.h.made = to
 	}
 	for ti := range m.towers {
@@ -210,8 +215,11 @@ func (p *transformerPass) advance(y []float32) int {
 		}
 		if a, to := tp.y.made, in.made; to > a {
 			tp.y.room(to)
-			tw.ln.apply(in.span(a, to), to-a, p.n)
-			tw.out.apply(p.n, to-a, tp.y.span(a, to))
+			xs, ys := in.span(a, to), tp.y.span(a, to)
+			p.phase(to-a, func(lo, hi int) {
+				tw.ln.apply(xs[lo*cfg.Dim:hi*cfg.Dim], hi-lo, p.n[lo*cfg.Dim:])
+				tw.out.apply(p.n[lo*cfg.Dim:], hi-lo, ys[lo*tw.out.Out:])
+			})
 			tp.y.made = to
 		}
 	}
@@ -226,15 +234,22 @@ func (p *transformerPass) advance(y []float32) int {
 	return p.done - a
 }
 
-// block runs a block over the frames its input x now reaches: the queries, keys
-// and values of the new ones, then the frames whose frames ahead are in, through
-// the attention and, with a convolution, once its half kernel after them is too
+// block runs a block over the frames its input x now reaches, in three phases
+// across the cores: the queries, keys and values of the new ones; the frames
+// whose frames ahead are in, through the attention and either the feed-forward
+// or, with a convolution, its gated inputs; and the frames whose half kernel
+// after them is gated too, through the convolution and the feed-forward
 func (p *transformerPass) block(l *layer, b *blockPass, x *rows) {
+	dim, fo, w := p.m.cfg.Dim, l.ff1.Out, l.ff2.In
 	if a, to := b.k.made, x.made; to > a {
 		b.q.room(to)
 		b.k.room(to)
 		b.v.room(to)
-		l.project(x.span(a, to), to-a, p.n, b.q.span(a, to), b.k.span(a, to), b.v.span(a, to))
+		xs, qs, ks, vs := x.span(a, to), b.q.span(a, to), b.k.span(a, to), b.v.span(a, to)
+		p.phase(to-a, func(lo, hi int) {
+			s := lo * dim
+			l.project(xs[s:hi*dim], hi-lo, p.n[s:], qs[s:], ks[s:], vs[s:])
+		})
 		b.q.made, b.k.made, b.v.made = to, to, to
 	}
 	attended := b.h
@@ -242,18 +257,27 @@ func (p *transformerPass) block(l *layer, b *blockPass, x *rows) {
 		attended = b.a
 	}
 	if a, to := attended.made, p.upto(attended.lag); to > a {
-		p.m.attend(b.q.span(a, to), b.k.buf, b.v.buf, a, to, b.k.base, b.ahead, p.T, p.att)
-		l.o.apply(p.att, to-a, p.o)
 		attended.room(to)
-		h := attended.span(a, to)
-		for j, v := range x.span(a, to) {
-			h[j] = v + p.o[j]
-		}
-		if l.conv == nil {
-			l.feed(h, to-a, p.n, p.ff, p.hid, p.o)
-		} else {
+		var gs []float32
+		if l.conv != nil {
 			b.g.room(to)
-			l.conv.gated(h, to-a, p.n, p.up, b.g.span(a, to))
+			gs = b.g.span(a, to)
+		}
+		xs, qs, hs := x.span(a, to), b.q.span(a, to), attended.span(a, to)
+		p.phase(to-a, func(lo, hi int) {
+			s, h := lo*dim, hs[lo*dim:hi*dim]
+			p.m.attend(qs[s:], b.k.buf, b.v.buf, a+lo, a+hi, b.k.base, b.ahead, p.T, p.att[s:])
+			l.o.apply(p.att[s:], hi-lo, p.o[s:])
+			for j, v := range xs[s : hi*dim] {
+				h[j] = v + p.o[s+j]
+			}
+			if l.conv == nil {
+				l.feed(h, hi-lo, p.n[s:], p.ff[lo*fo:], p.hid[lo*w:], p.o[s:])
+			} else {
+				l.conv.gated(h, hi-lo, p.n[s:], p.up[2*s:], gs[s:])
+			}
+		})
+		if l.conv != nil {
 			b.g.made = to
 		}
 		attended.made = to
@@ -265,10 +289,13 @@ func (p *transformerPass) block(l *layer, b *blockPass, x *rows) {
 	if to <= a {
 		return
 	}
-	l.conv.depthwise(b.g.buf, b.g.base, a, to, p.T, p.att)
 	b.h.room(to)
-	h := b.h.span(a, to)
-	l.conv.add(p.att, to-a, p.n, p.o, b.a.span(a, to), h)
-	l.feed(h, to-a, p.n, p.ff, p.hid, p.o)
+	rs, hs := b.a.span(a, to), b.h.span(a, to)
+	p.phase(to-a, func(lo, hi int) {
+		s, h := lo*dim, hs[lo*dim:hi*dim]
+		l.conv.depthwise(b.g.buf, b.g.base, a+lo, a+hi, p.T, p.att[s:])
+		l.conv.add(p.att[s:], hi-lo, p.n[s:], p.o[s:], rs[s:hi*dim], h)
+		l.feed(h, hi-lo, p.n[s:], p.ff[lo*fo:], p.hid[lo*w:], p.o[s:])
+	})
 	b.h.made = to
 }
