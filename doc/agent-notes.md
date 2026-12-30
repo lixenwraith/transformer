@@ -42,8 +42,13 @@ that a document now states, and link the document instead.
 - `dots` keeps `dot`'s bits by summing each output as `dot` does: four
   accumulators of eight floats (NEON's of four), 32-float blocks (16) then
   8-float ones (4) into the first, the same fold, the tail fused into lane 0.
-  AVX2's 16 registers hold three outputs' sums: one weight row against three
-  patches ran cell128 at 276 frames a second, three rows against one at 196.
+  The four are summed apart until the fold, so AVX2's 16 registers take two of
+  each output's over a row and then the other two: six outputs' at once, two
+  weight rows against three patches, where all four allow three. One row against
+  three ran cell128 at 276 frames a second, three rows against one at 196. Both
+  passes over a stretch of the row at a time, 128 to 1,024 floats, the sums in
+  memory between, ran near's shape slower on a small core, 25 to 30 billion
+  multiply-adds a second against 32: its L1 is not what holds the kernel.
 - `TestKernelsMatchThePlainLoops` runs the NEON kernels under qemu (above); a
   kernel writing past its slice crashes that run in the runtime rather than
   failing the test. Speed needs a real arm64 device: a `GOOS=linux GOARCH=arm64

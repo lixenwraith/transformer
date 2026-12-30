@@ -504,7 +504,7 @@ func TestKernelsMatchThePlainLoops(t *testing.T) {
 		wide[i] *= 4
 	}
 	wide[7], wide[8], wide[40] = float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))
-	big := frames(1, 6200, 8)[0] // two rows of weights and four of inputs for dots
+	big := frames(1, 7300, 8)[0] // three rows of weights and four of inputs for dots
 	for n := range 1030 {
 		if n > 100 && n != 255 && n != 256 && n != 1023 {
 			continue
@@ -543,14 +543,14 @@ func TestKernelsMatchThePlainLoops(t *testing.T) {
 			if n == 0 {
 				continue
 			}
-			ws, xs, out := big[off:][:2*n], big[off+2*n:][:4*n], make([]float32, 9)
-			dots([]float32{s, w}, ws, xs, out[:8])
-			for i, v := range out[:8] {
-				if want := dot([]float32{s, w}[i%2], ws[i%2*n:][:n], xs[i/2*n:][:n]); math.Float32bits(v) != math.Float32bits(want) {
+			bs, ws, xs, out := []float32{s, w, -s}, big[off:][:3*n], big[off+3*n:][:4*n], make([]float32, 13)
+			dots(bs, ws, xs, out[:12])
+			for i, v := range out[:12] {
+				if want := dot(bs[i%3], ws[i%3*n:][:n], xs[i/3*n:][:n]); math.Float32bits(v) != math.Float32bits(want) {
 					t.Fatalf("dots of %d from %d, output %d: %g, dot's %g", n, off, i, v, want)
 				}
 			}
-			if out[8] != 0 {
+			if out[12] != 0 {
 				t.Fatalf("dots of %d from %d wrote past its outputs", n, off)
 			}
 		}

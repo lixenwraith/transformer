@@ -134,7 +134,23 @@ stream, cell128          before       557      307     1948      982
 
 A call allocates less after: at one thread the frame model's `Forward` 12.4 MB
 where it took 12.7, the plain 9.3 where 9.4, the frame model's stream 5.8 where
-6.2. The cell net's arithmetic is as before. The next table is the shapes
+6.2. The cell net's arithmetic is as before.
+
+Before `dots` took two weight rows at a time on AVX2, and after: one core of the
+same machine, pinned to a fast one and to a small one, nothing beside it, the
+builds in turn, medians of three processes, frames a second.
+
+```
+                                    a fast   a small
+Forward, cell128            before     531       298
+                            after      639       407
+stream, cell128             before     557       310
+                            after      635       401
+Forward, conv15-geglu682    before    4414      2829
+                            after     6333      4048
+```
+
+The next table is the shapes
 before, a frame model of 230 inputs into 318 outputs and a notes model of 16
 channels of 214, 71 cells and 318 outputs, near and with `Long`, frames a second
 on a 4-vCPU Xeon with AVX2, medians of five, one `-cpu` a process, with the GELU
@@ -236,19 +252,16 @@ more a stream, a step of near at cell128 touching 5.6 MB where 16 frames touch
 - Priority: P2
 - Affected files: `cells.go` (`conv.run`), `kernel_*`
 
-`dots` loads a weight row once for three cells' patches, each sum `dot`'s to
-the bit. At cell128 on one Xeon core the profile gave `dot` 90%, near 32%, the
-long three 42%, wide 15% and the cells 8%, and gives the kernel 88%, the
-patches' copies 4% and a row's GELU 2%; three weight rows against one patch
-ran 196 frames a second. A minute of mixed music heard through the rip's two
-models on one fast core of a Core Ultra 9 290HX spends 79% of its time in the
-notes model, 71% in the kernel; a small core runs cell128 at 0.55 of a fast
-one, 301 frames a second against 544. What is left: a small core's L1 of 32 KB
-does not hold near's three patches, 32 KB, where a fast core's 48 KB does:
-reading a frame's rows in place would hold them in 18 KB where a span is a
-multiple of 32 floats (near and long). Two load ports run the kernel's 16 loads
-a 12 multiply-adds of eight at 1.5 a cycle: two weight rows against three
-patches in two passes over the row, each half of `dot`'s accumulators, load 10.
+`dots` runs two weight rows against three cells' patches on AVX2, in two passes
+over the row, each half of `dot`'s accumulators, each sum `dot`'s to the bit: 10
+loads a 12 multiply-adds of eight where one row against three took 16. At
+cell128 on one Xeon core the profile gave `dot` 90%, near 32%, the long three
+42%, wide 15% and the cells 8%, and gives the kernel 88%, the patches' copies 4%
+and a row's GELU 2%. By one row the rip's models spent 78% of a hearing in the
+notes model on one core of a Core Ultra 9 290HX, 75% in the kernel. What is
+left: a small core's L1 of 32 KB does not hold near's three patches, 32 KB,
+where a fast core's 48 KB does: reading a frame's rows in place would hold them
+in 18 KB where a span is a multiple of 32 floats (near and long).
 
 ### Make a phone's cores beat one at 512 frames
 
