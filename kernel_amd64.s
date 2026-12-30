@@ -113,114 +113,157 @@ done:
 	VZEROUPPER
 	RET
 
-// FOLD sums a dot's four accumulators into the low lane of the first, as dotAVX2's fold
-#define FOLD(y0, y1, y2, y3, x0, x1) \
-	VADDPS       y1, y0, y0 \
-	VADDPS       y3, y2, y2 \
-	VADDPS       y2, y0, y0 \
-	VEXTRACTF128 $1, y0, x1 \
-	VADDPS       x1, x0, x0 \
-	VHADDPS      x0, x0, x0 \
-	VHADDPS      x0, x0, x0
+// PAIR takes the eight floats at off of three patches into a sum each of two weight
+// rows' outputs, a0 to a2 the first row's: a load of a patch serves both rows
+#define PAIR(off, a0, a1, a2, a3, a4, a5) \
+	VMOVUPS     off(AX)(DX*1), Y12  \
+	VMOVUPS     off(BX)(DX*1), Y13  \
+	VMOVUPS     off(R8)(DX*1), Y14  \
+	VFMADD231PS Y14, Y12, a0        \
+	VFMADD231PS Y14, Y13, a3        \
+	VMOVUPS     off(R9)(DX*1), Y14  \
+	VFMADD231PS Y14, Y12, a1        \
+	VFMADD231PS Y14, Y13, a4        \
+	VMOVUPS     off(R11)(DX*1), Y14 \
+	VFMADD231PS Y14, Y12, a2        \
+	VFMADD231PS Y14, Y13, a5
 
-// func dots3AVX2(b, w, x *float32, k, rows int, y *float32)
+// SUM folds an output's four sums into x, a's low lane, in dotAVX2's order: the
+// first two lie on the stack, a and b are the last
+#define SUM(a, b, first, second, x, t) \
+	VADDPS       b, a, a          \
+	VMOVUPS      first(SP), Y12   \
+	VADDPS       second(SP), Y12, Y12 \
+	VADDPS       a, Y12, a        \
+	VEXTRACTF128 $1, a, t         \
+	VADDPS       t, x, x          \
+	VHADDPS      x, x, x          \
+	VHADDPS      x, x, x
+
+// func dots3AVX2(b, w, x *float32, k, pairs, rows int, y *float32)
 // y[o], y[rows+o] and y[2·rows+o] are dot(b[o], w's row o, x's rows 0, 1 and 2),
-// rows of k, each summed as dotAVX2 sums it: a load of w serves the three
-TEXT ·dots3AVX2(SB), NOSPLIT, $0-48
+// rows of k, for the first 2·pairs rows of w, two at a time. The registers hold
+// two of each output's four sums, so the row is run twice, half its floats each.
+TEXT ·dots3AVX2(SB), NOSPLIT, $384-56
 	MOVQ b+0(FP), SI
 	MOVQ w+8(FP), AX
-	MOVQ x+16(FP), R11
+	MOVQ x+16(FP), R8
 	MOVQ k+24(FP), R10
-	MOVQ rows+32(FP), DX
-	MOVQ y+40(FP), DI
-	LEAQ (DX*4), R12  // a row of y
-	LEAQ (R10*4), R13 // a row of x
+	MOVQ pairs+32(FP), R12
+	MOVQ y+48(FP), DI
+	LEAQ (R8)(R10*4), R9
+	LEAQ (R9)(R10*4), R11
 
-row:
-	MOVQ    R11, BX
-	LEAQ    (BX)(R13*1), R8
-	LEAQ    (R8)(R13*1), R9
-	MOVQ    R10, CX
-	VMOVSS  (SI), X0 // b[o] in lane 0 of each first sum, the rest zero
-	VMOVAPS X0, X4
-	VMOVAPS X0, X8
-	VXORPS  Y1, Y1, Y1
-	VXORPS  Y2, Y2, Y2
-	VXORPS  Y3, Y3, Y3
-	VXORPS  Y5, Y5, Y5
+pair:
+	LEAQ    (AX)(R10*4), BX
+	VMOVSS  (SI), X0
+	VMOVAPS X0, X1
+	VMOVAPS X0, X2
+	VMOVSS  4(SI), X3
+	VMOVAPS X3, X4
+	VMOVAPS X3, X5
 	VXORPS  Y6, Y6, Y6
 	VXORPS  Y7, Y7, Y7
+	VXORPS  Y8, Y8, Y8
 	VXORPS  Y9, Y9, Y9
 	VXORPS  Y10, Y10, Y10
 	VXORPS  Y11, Y11, Y11
+	XORQ    DX, DX
+	MOVQ    R10, CX
 
-wide:
-	CMPQ        CX, $32
-	JLT         one
-	VMOVUPS     (AX), Y12
-	VMOVUPS     32(AX), Y13
-	VMOVUPS     64(AX), Y14
-	VMOVUPS     96(AX), Y15
-	VFMADD231PS (BX), Y12, Y0
-	VFMADD231PS 32(BX), Y13, Y1
-	VFMADD231PS 64(BX), Y14, Y2
-	VFMADD231PS 96(BX), Y15, Y3
-	VFMADD231PS (R8), Y12, Y4
-	VFMADD231PS 32(R8), Y13, Y5
-	VFMADD231PS 64(R8), Y14, Y6
-	VFMADD231PS 96(R8), Y15, Y7
-	VFMADD231PS (R9), Y12, Y8
-	VFMADD231PS 32(R9), Y13, Y9
-	VFMADD231PS 64(R9), Y14, Y10
-	VFMADD231PS 96(R9), Y15, Y11
-	ADDQ        $128, AX
-	ADDQ        $128, BX
-	ADDQ        $128, R8
-	ADDQ        $128, R9
-	SUBQ        $32, CX
-	JMP         wide
+first:
+	CMPQ CX, $32
+	JLT  eights
+	PAIR(0, Y0, Y1, Y2, Y3, Y4, Y5)
+	PAIR(32, Y6, Y7, Y8, Y9, Y10, Y11)
+	ADDQ $128, DX
+	SUBQ $32, CX
+	JMP  first
 
-one:
-	CMPQ        CX, $8
-	JLT         fold
-	VMOVUPS     (AX), Y12
-	VFMADD231PS (BX), Y12, Y0
-	VFMADD231PS (R8), Y12, Y4
-	VFMADD231PS (R9), Y12, Y8
-	ADDQ        $32, AX
-	ADDQ        $32, BX
-	ADDQ        $32, R8
-	ADDQ        $32, R9
-	SUBQ        $8, CX
-	JMP         one
+eights:
+	CMPQ CX, $8
+	JLT  keep
+	PAIR(0, Y0, Y1, Y2, Y3, Y4, Y5)
+	ADDQ $32, DX
+	SUBQ $8, CX
+	JMP  eights
+
+keep:
+	VMOVUPS Y0, 0(SP)
+	VMOVUPS Y1, 32(SP)
+	VMOVUPS Y2, 64(SP)
+	VMOVUPS Y3, 96(SP)
+	VMOVUPS Y4, 128(SP)
+	VMOVUPS Y5, 160(SP)
+	VMOVUPS Y6, 192(SP)
+	VMOVUPS Y7, 224(SP)
+	VMOVUPS Y8, 256(SP)
+	VMOVUPS Y9, 288(SP)
+	VMOVUPS Y10, 320(SP)
+	VMOVUPS Y11, 352(SP)
+	VXORPS  Y0, Y0, Y0
+	VXORPS  Y1, Y1, Y1
+	VXORPS  Y2, Y2, Y2
+	VXORPS  Y3, Y3, Y3
+	VXORPS  Y4, Y4, Y4
+	VXORPS  Y5, Y5, Y5
+	VXORPS  Y6, Y6, Y6
+	VXORPS  Y7, Y7, Y7
+	VXORPS  Y8, Y8, Y8
+	VXORPS  Y9, Y9, Y9
+	VXORPS  Y10, Y10, Y10
+	VXORPS  Y11, Y11, Y11
+	MOVQ    DX, R13
+	XORQ    DX, DX
+	MOVQ    R10, R15
+	SHRQ    $5, R15
+	JZ      fold
+
+second:
+	PAIR(64, Y0, Y1, Y2, Y3, Y4, Y5)
+	PAIR(96, Y6, Y7, Y8, Y9, Y10, Y11)
+	ADDQ $128, DX
+	DECQ R15
+	JNZ  second
 
 fold:
-	FOLD(Y0, Y1, Y2, Y3, X0, X1)
-	FOLD(Y4, Y5, Y6, Y7, X4, X5)
-	FOLD(Y8, Y9, Y10, Y11, X8, X9)
+	SUM(Y0, Y6, 0, 192, X0, X12)
+	SUM(Y1, Y7, 32, 224, X1, X12)
+	SUM(Y2, Y8, 64, 256, X2, X12)
+	SUM(Y3, Y9, 96, 288, X3, X12)
+	SUM(Y4, Y10, 128, 320, X4, X12)
+	SUM(Y5, Y11, 160, 352, X5, X12)
+	MOVQ R13, DX
 
 tail:
 	TESTQ       CX, CX
 	JZ          store
-	VMOVSS      (AX), X12
-	VFMADD231SS (BX), X12, X0
-	VFMADD231SS (R8), X12, X4
-	VFMADD231SS (R9), X12, X8
-	ADDQ        $4, AX
-	ADDQ        $4, BX
-	ADDQ        $4, R8
-	ADDQ        $4, R9
+	VMOVSS      (AX)(DX*1), X12
+	VMOVSS      (BX)(DX*1), X13
+	VFMADD231SS (R8)(DX*1), X12, X0
+	VFMADD231SS (R9)(DX*1), X12, X1
+	VFMADD231SS (R11)(DX*1), X12, X2
+	VFMADD231SS (R8)(DX*1), X13, X3
+	VFMADD231SS (R9)(DX*1), X13, X4
+	VFMADD231SS (R11)(DX*1), X13, X5
+	ADDQ        $4, DX
 	DECQ        CX
 	JMP         tail
 
 store:
+	MOVQ   rows+40(FP), DX
+	SHLQ   $2, DX
 	VMOVSS X0, (DI)
-	VMOVSS X4, (DI)(R12*1)
-	VMOVSS X8, (DI)(R12*2)
-	ADDQ   $4, SI
-	ADDQ   $4, DI
-	DECQ   DX
-	JNZ    row
+	VMOVSS X3, 4(DI)
+	VMOVSS X1, (DI)(DX*1)
+	VMOVSS X4, 4(DI)(DX*1)
+	VMOVSS X2, (DI)(DX*2)
+	VMOVSS X5, 4(DI)(DX*2)
+	LEAQ   (BX)(R10*4), AX
+	ADDQ   $8, SI
+	ADDQ   $8, DI
+	DECQ   R12
+	JNZ    pair
 	VZEROUPPER
 	RET
 
